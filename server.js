@@ -14,6 +14,9 @@ function resolveDataDir() {
   return '/tmp/decorum-data';
 }
 const DATA = resolveDataDir();
+// $DATA_DIR/app.db is the one path the runtime replicates; refuse to run
+// anywhere else without saying so loudly in the log.
+if (process.env.DATA_DIR && DATA !== process.env.DATA_DIR) console.error('WARNING: DATA_DIR set to', process.env.DATA_DIR, 'but using', DATA, '- data will NOT persist');
 console.log('Decorum data dir:', DATA, process.env.DATA_DIR ? '(runtime persistent)' : '(temporary)');
 try {
   const marker = path.join(DATA, 'persist-marker.txt');
