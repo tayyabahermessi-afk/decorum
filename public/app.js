@@ -170,7 +170,7 @@ function briefPasses(briefText, list, contacts, ownName) {
   const names = namesInText(briefText);
   if (!names.length) return true;
   const listed = new Set();
-  for (const c of (list || [])) {
+  for (const c of [...(list || []), ...(contacts || [])]) {
     if (c.name) listed.add(String(c.name).toLowerCase());
     if (c.company) listed.add(String(c.company).toLowerCase());
     if (c.email) listed.add(String(c.email).toLowerCase());
@@ -293,7 +293,7 @@ const views = {
         ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
         : 'Your key relationships are in good shape';
       nextCard.querySelector('.count-pill').textContent = d.stats.stale;
-      nextCard.querySelectorAll('.step').forEach(o => o.remove());
+      nextCard.querySelectorAll('.step, .empty').forEach(o => o.remove());
       if (!d.steps.length) nextCard.append(h('div', { class: 'empty' }, 'Nothing needs you right now.'));
       else for (const s of d.steps) nextCard.append(stepRow(s));
       keyCard.innerHTML = '<div class="card-head-spread"><h2 style="margin:0">Key relationships</h2><a class="small" href="#people">See everyone →</a></div>';

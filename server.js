@@ -940,7 +940,9 @@ async function gmailProfile(sub) {
   return r;
 }
 async function gmailHistory(sub, startHistoryId, pageToken) {
-  const params = new URLSearchParams({ startHistoryId: String(startHistoryId), historyTypes: 'messageAdded,messageDeleted', maxResults: '500' });
+  const params = new URLSearchParams({ startHistoryId: String(startHistoryId), maxResults: '500' });
+  params.append('historyTypes', 'messageAdded');
+  params.append('historyTypes', 'messageDeleted');
   if (pageToken) params.set('pageToken', pageToken);
   return gmailFetch(sub, '/gmail/v1/users/me/history?' + params.toString());
 }
@@ -998,6 +1000,9 @@ async function watchUser(sub, trigger) {
     return { started: true, newMsgs, trigger, elapsed: Date.now() - t0 };
   } catch (e) {
     console.error('watch failed', sub, e.message);
+    // a 404 means the stored history cursor is too old; drop it so the next
+    // pass re-reads from the current mailbox state instead of failing forever
+    if (/Gmail 404/.test(String(e.message || ''))) db.prepare('UPDATE users SET history_id=NULL WHERE google_sub=?').run(sub);
     db.prepare('UPDATE users SET sync_error=? WHERE google_sub=?').run(String(e.message || e).slice(0, 300), sub);
     return { started: true, error: String(e.message || e) };
   } finally { syncing.delete(sub); }
