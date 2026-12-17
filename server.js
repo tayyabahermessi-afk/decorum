@@ -1,0 +1,763 @@
+// Decorum: personal CRM that builds itself from your Gmail.
+// Google OAuth (env-configured) + Gmail API (read-only) + Gemini analysis everywhere.
+// Multi-user: each signed-in Google account gets its own CRM, synced automatically.
+const http = require('http'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+// ---------------- data dir + db ----------------
+function resolveDataDir() {
+  const candidates = [process.env.DATA_DIR, '/data', path.join(os.tmpdir(), 'decorum-data')].filter(Boolean);
+  for (const d of candidates) {
+    try { fs.mkdirSync(d, { recursive: true }); fs.accessSync(d, fs.constants.W_OK); return d; }
+    catch (e) { console.warn('data dir unusable:', d, e.message); }
+  }
+  return '/tmp/decorum-data';
+}
+const DATA = resolveDataDir();
+console.log('Decorum data dir:', DATA, process.env.DATA_DIR ? '(runtime persistent)' : '(temporary)');
+const db = new DatabaseSync(path.join(DATA, 'app.db'));
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (google_sub TEXT PRIMARY KEY, email TEXT, name TEXT, picture TEXT, refresh_enc TEXT, created INTEGER, last_sync INTEGER, sync_error TEXT);
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, google_sub TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS contacts (user_sub TEXT, email TEXT, name TEXT, company TEXT, role TEXT, rel_type TEXT, ai_summary TEXT, tags TEXT, score INTEGER DEFAULT 50, score_reason TEXT, last_contact_at INTEGER DEFAULT 0, first_seen_at INTEGER DEFAULT 0, msgs_in INTEGER DEFAULT 0, msgs_out INTEGER DEFAULT 0, threads INTEGER DEFAULT 0, ai_profile_at INTEGER DEFAULT 0, ai_insight TEXT, ai_insight_at INTEGER DEFAULT 0, updated INTEGER, PRIMARY KEY (user_sub, email));
+CREATE TABLE IF NOT EXISTS messages (msg_id TEXT PRIMARY KEY, user_sub TEXT, thread_id TEXT, internal_date INTEGER, from_addr TEXT, from_name TEXT, to_addrs TEXT, subject TEXT, body TEXT, snippet TEXT);
+CREATE TABLE IF NOT EXISTS interactions (user_sub TEXT, thread_id TEXT, subject TEXT, first_date INTEGER, last_date INTEGER, msg_count INTEGER DEFAULT 0, direction TEXT, participants TEXT, body TEXT, snippet TEXT, ai_summary TEXT, ai_topics TEXT, ai_next TEXT, summarized_at INTEGER DEFAULT 0, updated INTEGER, PRIMARY KEY (user_sub, thread_id));
+CREATE TABLE IF NOT EXISTS suggestions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_sub TEXT, contact_email TEXT, kind TEXT, text TEXT, created INTEGER, done INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+`);
+try { db.exec('ALTER TABLE suggestions ADD COLUMN sig TEXT'); } catch (e) {}
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sug_sig ON suggestions(user_sub, sig)'); } catch (e) {}
+for (const sql of [
+  'CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_sub, internal_date)',
+  'CREATE INDEX IF NOT EXISTS idx_interactions_user ON interactions(user_sub, last_date)',
+  'CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_sub, last_contact_at)',
+  'CREATE INDEX IF NOT EXISTS idx_sug_user ON suggestions(user_sub, done)',
+]) { try { db.exec(sql); } catch (e) {} }
+
+// ---------------- config ----------------
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://decorum.apps.argus.hermessi.com').replace(/\/$/, '');
+// Decorum uses its OWN Google OAuth client (credentials in oauth-config.json),
+// with the redirect URI registered directly on this app — no shared client,
+// no relay bridge. Env vars still override if ever set.
+let _oauthFile = null;
+try { _oauthFile = JSON.parse(fs.readFileSync(path.join(__dirname, 'oauth-config.json'), 'utf8')); } catch (e) {}
+// The config file is Decorum's own client and always wins. The container's
+// GOOGLE_CLIENT_* env vars belong to the shared client (Declutter's), so they
+// are only a fallback when no config file exists.
+const CLIENT_ID = (_oauthFile && _oauthFile.clientId) || process.env.GOOGLE_CLIENT_ID || '';
+const CLIENT_SECRET = (_oauthFile && _oauthFile.clientSecret) || process.env.GOOGLE_CLIENT_SECRET || '';
+const OAUTH_REDIRECT = (process.env.OAUTH_REDIRECT_URI || (_oauthFile && _oauthFile.redirectUri) || (APP_BASE_URL + '/api/auth/callback')).replace(/\/$/, '');
+const TOKEN_ENCRYPTION_KEY = process.env.TOKEN_ENCRYPTION_KEY || (_oauthFile && _oauthFile.tokenKey) || '';
+const AI_KEY = process.env.GEMINI_API_KEY || process.env.GEMYNI || process.env.AI_API_KEY || '';
+const AI_MODEL = process.env.AI_MODEL || 'gemini-3.5-flash-lite';
+const COOKIE_SECURE = !APP_BASE_URL.includes('localhost');
+console.log('OAuth client:', CLIENT_ID ? CLIENT_ID.slice(0, 18) + '...' : 'MISSING', '| redirect:', OAUTH_REDIRECT);
+const encKeyBytes = () => crypto.createHash('sha256').update(TOKEN_ENCRYPTION_KEY).digest();
+function encrypt(plain) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', encKeyBytes(), iv); const e = Buffer.concat([c.update(plain, 'utf8'), c.final()]); return `${iv.toString('base64')}.${c.getAuthTag().toString('base64')}.${e.toString('base64')}`; }
+function decrypt(blob) { const [ivB, tagB, eB] = blob.split('.'); const d = crypto.createDecipheriv('aes-256-gcm', encKeyBytes(), Buffer.from(ivB, 'base64')); d.setAuthTag(Buffer.from(tagB, 'base64')); return Buffer.concat([d.update(Buffer.from(eB, 'base64')), d.final()]).toString('utf8'); }
+const oauthConfigured = () => Boolean(CLIENT_ID && CLIENT_SECRET && TOKEN_ENCRYPTION_KEY && OAUTH_REDIRECT);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------------- sessions ----------------
+const SESSION_COOKIE = 'nr_sess', STATE_COOKIE = 'nr_state';
+function getCookie(req, name) { const m = (req.headers.cookie || '').match(new RegExp('(?:^|; )' + name + '=([^;]+)')); return m ? decodeURIComponent(m[1]) : null; }
+function sessionUser(req) {
+  const t = getCookie(req, SESSION_COOKIE);
+  if (!t) return null;
+  const s = db.prepare('SELECT google_sub FROM sessions WHERE token=?').get(t);
+  if (!s) return null;
+  return db.prepare('SELECT google_sub,email,name,picture,last_sync,sync_error FROM users WHERE google_sub=?').get(s.google_sub) || null;
+}
+const sessionCookie = token => `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; ${COOKIE_SECURE ? 'Secure; ' : ''}SameSite=Lax; Max-Age=${365 * 86400}`;
+
+// ---------------- Google OAuth ----------------
+function authUrl(state) {
+  const p = new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: OAUTH_REDIRECT, response_type: 'code',
+    scope: 'openid email profile https://www.googleapis.com/auth/gmail.readonly',
+    access_type: 'offline', prompt: 'select_account consent', include_granted_scopes: 'true', state
+  });
+  return 'https://accounts.google.com/o/oauth2/v2/auth?' + p.toString();
+}
+async function exchangeCode(code) {
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ code, client_id: CLIENT_ID, client_secret: CLIENT_SECRET, redirect_uri: OAUTH_REDIRECT, grant_type: 'authorization_code' }) });
+  if (!r.ok) throw new Error('token exchange ' + r.status + ': ' + (await r.text()).slice(0, 300));
+  const t = await r.json();
+  const info = await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { authorization: 'Bearer ' + t.access_token } });
+  const u = await info.json();
+  if (!t.refresh_token) {
+    const existing = db.prepare('SELECT refresh_enc FROM users WHERE google_sub=?').get(u.sub || '');
+    if (!existing) throw new Error('no refresh token returned');
+    db.prepare('UPDATE users SET email=?, name=?, picture=? WHERE google_sub=?').run(u.email || '', u.name || u.email || '', u.picture || '', u.sub);
+    return { sub: u.sub || '', email: u.email || '', name: u.name || u.email || '' };
+  }
+  db.prepare('INSERT INTO users(google_sub,email,name,picture,refresh_enc,created) VALUES(?,?,?,?,?,?) ON CONFLICT(google_sub) DO UPDATE SET email=excluded.email,name=excluded.name,picture=excluded.picture,refresh_enc=excluded.refresh_enc')
+    .run(u.sub || '', u.email || '', u.name || u.email || '', u.picture || '', encrypt(t.refresh_token), Date.now());
+  return { sub: u.sub || '', email: u.email || '', name: u.name || u.email || '' };
+}
+async function gmailAccessToken(sub) {
+  const u = db.prepare('SELECT refresh_enc FROM users WHERE google_sub=?').get(sub);
+  if (!u) throw new Error('not connected');
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ refresh_token: decrypt(u.refresh_enc), client_id: CLIENT_ID, client_secret: CLIENT_SECRET, grant_type: 'refresh_token' }) });
+  if (!r.ok) throw new Error('refresh ' + r.status + ': ' + (await r.text()).slice(0, 200));
+  const t = await r.json();
+  return t.access_token;
+}
+async function gmailFetch(sub, url) {
+  const token = await gmailAccessToken(sub);
+  const r = await fetch('https://gmail.googleapis.com' + url, { headers: { authorization: 'Bearer ' + token } });
+  if (!r.ok) throw new Error('Gmail ' + r.status + ': ' + (await r.text()).slice(0, 200));
+  return r.json();
+}
+
+// ---------------- AI ----------------
+function aiReady() { return Boolean(AI_KEY); }
+async function callAI(system, user, retries = 3) {
+  if (!aiReady()) throw new Error('no AI key configured');
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(AI_MODEL)}:generateContent?key=${encodeURIComponent(AI_KEY)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }) });
+      if (!r.ok) {
+        const t = await r.text(); lastErr = new Error('AI ' + r.status + ': ' + (t.slice(0, 200)));
+        if (r.status === 429 || r.status === 503 || r.status >= 500) { await sleep(1500 * (i + 1)); continue; }
+        throw lastErr;
+      }
+      const j = await r.json();
+      return (j.candidates?.[0]?.content?.parts?.map(x => x.text).join('') || '').trim();
+    } catch (e) { lastErr = e; if (i < retries) await sleep(1000 * (i + 1)); }
+  }
+  throw lastErr;
+}
+function parseJSON(text) {
+  if (!text) return null;
+  let t = text.trim();
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  try { return JSON.parse(t); } catch (e) { const m = t.match(/(\{[\s\S]*\}|\[[\s\S]*\])/); if (m) try { return JSON.parse(m[1]); } catch (e2) {} }
+  return null;
+}
+async function aiJSON(system, user, retries = 3) {
+  const out = await callAI(system, user, retries);
+  const j = parseJSON(out);
+  if (!j) throw new Error('AI returned unparsable JSON');
+  return j;
+}
+
+// ---------------- Gmail helpers ----------------
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+function headersOf(m) { const h = {}; for (const x of (m.payload?.headers || [])) h[x.name.toLowerCase()] = x.value; return h; }
+function bodyText(payload) {
+  if (!payload) return '';
+  if (payload.mimeType === 'text/plain' && payload.body?.data) return Buffer.from(payload.body.data, 'base64url').toString('utf8');
+  if (payload.mimeType === 'text/html' && payload.body?.data) return Buffer.from(payload.body.data, 'base64url').toString('utf8')
+    .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(?:p|div|tr|li|h[1-6]|blockquote|section|table)>/gi, '\n').replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>');
+  if (payload.parts) return payload.parts.map(bodyText).join('\n');
+  return '';
+}
+function stripQuoted(body) {
+  const lines = String(body || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  for (const l of lines) {
+    if (/^\s*>/.test(l)) break;
+    if (/^On .+wrote:\s*$/i.test(l.trim())) break;
+    if (/^-{2,}\s*(Original|Forwarded)\s+Message\s*-{2,}/i.test(l.trim())) break;
+    if (/^Begin forwarded message\s*:?/i.test(l.trim())) break;
+    if (/^From:\s.+/i.test(l.trim()) && out.length > 2) break;
+    out.push(l);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').slice(0, 4000);
+}
+function parseAddr(v) {
+  const s = String(v || '');
+  const m = s.match(/^(.*)<([^>]+)>$/);
+  if (m) return { name: m[1].replace(/"/g, '').trim(), email: m[2].trim().toLowerCase() };
+  const bare = s.match(EMAIL_RE);
+  return { name: '', email: bare ? bare[0].toLowerCase() : '' };
+}
+function addrsFrom(v) { return String(v || '').split(',').map(parseAddr).filter(x => x.email && EMAIL_RE.test(x.email)); }
+function cleanSubject(s) { return String(s || '(no subject)').replace(/^(re|fwd|fw|antwort|aw|sv|rv)\s*:\s*/i, '').trim(); }
+function relDays(ms) { return Math.max(0, Math.floor((Date.now() - ms) / 86400e3)); }
+
+// ---------------- display filters (no storage changes) ----------------
+// Decorum shows only real network: conversations with people the user has also
+// written to, hiding newsletters, promotions, receipts and no-reply senders.
+// All filtering happens at display/API time; nothing is deleted from storage.
+const NO_REPLY_RE = /no-?reply|donotreply|noreply|newsletter|marketing|promos?@|promotions?@|billing@|orders?@|receipts?@|invoices?@|support@|info@|help@|service@|account@|updates?@|notifications?@|alerts?@|team@|automated|mailer|mailblast|emailblast|events?@|news@|offers?@|security@|dispatch@|mailing@|digest@|unsubscribe/i;
+const PROMO_SUBJECT_RE = /unsubscribe|newsletter|promotion|promotional|promo code|limited time|act now|don't miss|hurry|weekly digest|daily digest|receipt|invoice|statement|order confirmation|order #|shipping confirmation|billing statement|payment confirmation|you're almost|you're in|free gift|free trial|free sample|special offer|exclusive offer|flash sale|big sale|save \d+|\d+% off|last chance|final call|new arrivals/i;
+const PROMO_TOPIC_RE = /\b(newsletter|promotion|promo|discount|coupon|voucher|receipt|invoice|unsubscribe|subscription|billing|payment|sponsor|marketing|advertis\w*)\b/i;
+function isNoReplyEmail(email, name) { return NO_REPLY_RE.test((String(email || '') + ' ' + String(name || '')).toLowerCase()); }
+function isPromoInteraction(i) {
+  if (PROMO_SUBJECT_RE.test(String(i.subject || ''))) return true;
+  const parts = JSON.parse(i.participants || '[]');
+  if (parts.some(e => isNoReplyEmail(e, ''))) return true;
+  if (PROMO_TOPIC_RE.test(String(i.ai_topics || ''))) return true;
+  if (PROMO_TOPIC_RE.test(String(i.ai_summary || ''))) return true;
+  return false;
+}
+function userWroteSet(sub) { return new Set(db.prepare('SELECT email FROM contacts WHERE user_sub=? AND msgs_out>0').all(sub).map(r => r.email)); }
+function realContact(c, wrote) { return wrote.has(c.email) && !isNoReplyEmail(c.email, c.name); }
+function realInteractions(sub, wrote) {
+  return db.prepare('SELECT thread_id,subject,participants,direction,last_date,msg_count,ai_summary,ai_topics,ai_next,snippet FROM interactions WHERE user_sub=?').all(sub)
+    .filter(i => !isPromoInteraction(i) && JSON.parse(i.participants || '[]').some(e => wrote.has(e)));
+}
+// One shared rule for the card, the list and the contact status: someone needs
+// attention if the user owes them a reply, or promised them something, or the
+// contact is overdue (last contact > 30 days).
+// ---------------- signature contacts ----------------
+// For emails from the signature-sender address(es), the real contact is the
+// person named in the email signature, not the From address. Every distinct
+// signature becomes its own contact. Applied during sync for new messages and
+// idempotently over existing rows; nothing else is deleted.
+const SIGNATURE_CONTACT_FROM = ['anum.tayyaba98@gmail.com', 'anjum.tayyaba98@gmail.com'];
+const isSignatureSender = email => SIGNATURE_CONTACT_FROM.includes(String(email || '').toLowerCase());
+function extractSignatureContact(body, fallbackName) {
+  const raw = String(body || '');
+  // auto-generated mail has no person signature; do not parse it
+  if (/you received this email|you are receiving this email|this email was sent to|don't want to receive|manage your preferences|report this event|google llc|calendly|unsubscribe/i.test(raw)) {
+    return { name: String(fallbackName || '').trim(), email: '', role: '', company: '', fromBody: false };
+  }
+  const lines = raw.replace(/\r/g, '').split('\n');
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (/^[-\u2014\u2013]{2,}\s*$/.test(t)) { start = i + 1; break; }
+    if (/^(best|kind|warm|regards|best regards|kind regards|warm regards|thanks|thank you|cheers|sincerely|yours|yours truly|many thanks|with thanks|thanks and best|all the best|regards,|thanks,)[,.!\s]*$/i.test(t) && lines[i + 1] !== undefined && lines[i + 1].trim()) { start = i + 1; break; }
+    if (/^sent from (my |an? )?(iphone|ipad|android|mobile|galaxy|tablet|device)/i.test(t)) { start = i + 1; break; }
+  }
+  let region;
+  if (start >= 0) region = lines.slice(start);
+  else {
+    // no signature marker: only trust a block that ends with real contact info
+    const nonEmpty = [];
+    for (const l of lines) if (l.trim()) nonEmpty.push(l.trim());
+    const tail = nonEmpty.slice(-5);
+    if (tail.some(l => /@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|^\+?[\d\s().-]{7,}$|linkedin|https?:\/\//i.test(l.trim()))) region = tail;
+    else return { name: String(fallbackName || '').trim(), email: '', role: '', company: '', fromBody: false };
+  }
+  let name = '', email = '', role = '', company = '';
+  for (const l of region) {
+    const t = l.trim();
+    if (!t) continue;
+    const m = t.match(EMAIL_RE);
+    if (m) { if (!email) email = m[0].toLowerCase(); continue; }
+    if (/^(https?:\/\/|www\.)/i.test(t)) continue;
+    if (/^\+?[\d\s().-]{7,}$/.test(t)) continue;
+    if (/^(linkedin|twitter|facebook|instagram|skype|zoom|@)/i.test(t)) continue;
+    if (/^(p\.?s\.?|ps:|note:|office|address|email|phone|mobile|tel\.?|fax|web|website|follow us)/i.test(t)) continue;
+    if (/^(date|subject|from|to|cc|bcc|sent|reply-to|message-id|attachments?|references?|mime-version|content-type|begin forwarded|forwarded message)[:\s]/i.test(t)) continue;
+    const clean = t.replace(/^[,.!?;:\-\u2014\u2013\s]+/, '').replace(/[,.!?;:]+$/, '').trim();
+    if (!clean || !/[A-Za-z]{2,}/.test(clean) || /^\d/.test(clean)) continue;
+    if (/^(all the best|best regards|kind regards|warm regards|many thanks|with thanks|thanks and best|sent from my)/i.test(clean)) continue;
+    if (!name) {
+      if (clean.split(/\s+/).length > 4) continue;            // a person's name is short
+      if (/[,.!?;:]/.test(clean.replace(/[,.;:]+$/, ''))) continue; // no mid-line punctuation
+      name = clean;
+      continue;
+    }
+    if (!role) {
+      // role line: "Head of Sales, Northpeak" -> role + company
+      const parts = clean.split(',').map(x => x.trim()).filter(Boolean);
+      role = parts[0] || '';
+      if (parts.length > 1) company = parts.slice(1).join(', ');
+      else if (!company) { /* single token: could be company on its own line, keep as role */ }
+      continue;
+    }
+    if (!company && role) company = clean;
+  }
+  return { name: name || String(fallbackName || '').trim(), email, role, company, fromBody: Boolean(name) };
+}
+async function applySignatureContacts(sub) {
+  const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
+  // canonical key for signers whose signature carries no distinct email
+  const RAW_CANON = 'anjum.tayyaba98@gmail.com';
+  // repair: undo earlier greedy rewrites that pointed at non-people
+  // (newsletter/no-reply/auto addresses and the user's own address)
+  const bad = db.prepare('SELECT email FROM contacts WHERE user_sub=?').all(sub).map(r => r.email).filter(e => isNoReplyEmail(e, '') || (user && e === user.email));
+  for (const be of bad) {
+    db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, be);
+    db.prepare('UPDATE messages SET from_addr=?, from_name=? WHERE user_sub=? AND from_addr=?').run(RAW_CANON, '', sub, be);
+    const ints = db.prepare('SELECT thread_id, participants FROM interactions WHERE user_sub=? AND participants LIKE ?').all(sub, '%' + be + '%');
+    for (const i of ints) {
+      let parts; try { parts = JSON.parse(i.participants); } catch (e) { continue; }
+      const next = parts.filter(a => String(a).toLowerCase() !== be);
+      if (next.length !== parts.length) db.prepare('UPDATE interactions SET participants=? WHERE user_sub=? AND thread_id=?').run(JSON.stringify(next), sub, i.thread_id);
+    }
+  }
+  const places = SIGNATURE_CONTACT_FROM.map(() => '?').join(',');
+  const msgs = db.prepare(`SELECT msg_id, thread_id, from_addr, from_name, body, internal_date FROM messages WHERE user_sub=? AND lower(from_addr) IN (${places}) ORDER BY internal_date ASC`).all(sub, ...SIGNATURE_CONTACT_FROM);
+  if (!msgs.length) return 0;
+  const identities = new Map(); // target email -> { name, role, company, fromBody }
+  const threadSigner = new Map(); // thread_id -> that thread's signer email
+  let changed = 0;
+  let fetchBudget = 30;
+  for (const m of msgs) {
+    let sig = extractSignatureContact(m.body, m.from_name);
+    if ((!sig.name && !sig.email) && user && fetchBudget > 0) {
+      // stored body lacks a readable signature -> re-fetch the full message
+      fetchBudget--;
+      try {
+        const full = await gmailFetch(sub, `/gmail/v1/users/me/messages/${m.msg_id}?format=full`);
+        const body = stripQuoted(bodyText(full.payload)) || full.snippet || '';
+        const sig2 = extractSignatureContact(body, m.from_name);
+        if (sig2.name || sig2.email) { sig = sig2; db.prepare('UPDATE messages SET body=? WHERE msg_id=?').run(String(body).slice(0, 4000), m.msg_id); }
+      } catch (e) { console.warn('signature refetch failed', m.msg_id, e.message); }
+    }
+    const goodEmail = sig.email && sig.email !== m.from_addr && sig.email !== (user && user.email) && !isNoReplyEmail(sig.email, '');
+    const target = goodEmail ? sig.email : RAW_CANON;
+    const idn = { name: sig.name || m.from_name || target, role: sig.role || '', company: sig.company || '', fromBody: Boolean(sig.fromBody) };
+    const existing = identities.get(target);
+    // for a shared mailbox, real signature names win over From-header fallbacks
+    if (!existing || !existing.fromBody || (existing.fromBody && idn.fromBody)) identities.set(target, idn);
+    else if (existing.fromBody && !idn.fromBody) { /* keep the real signer */ }
+    threadSigner.set(m.thread_id, target);
+    console.log('sigdbg', m.msg_id, '| name:', (sig.name || m.from_name || '').slice(0, 40), '| role:', (sig.role || '').slice(0, 40), '| company:', (sig.company || '').slice(0, 40), '| email:', sig.email || '-');
+    if (target !== m.from_addr || (sig.name && m.from_name !== sig.name)) {
+      db.prepare('UPDATE messages SET from_addr=?, from_name=? WHERE msg_id=?').run(target, sig.name || m.from_name, m.msg_id);
+      changed++;
+    }
+  }
+  const rawTargets = [...identities.keys()].filter(k => !SIGNATURE_CONTACT_FROM.includes(k));
+  const hasMoved = rawTargets.length > 0;
+  // outgoing To: addresses that still carry the raw sender -> every signature person
+  for (const raw of SIGNATURE_CONTACT_FROM) {
+    const outs = db.prepare('SELECT msg_id, to_addrs FROM messages WHERE user_sub=? AND lower(to_addrs) LIKE ?').all(sub, '%' + raw + '%');
+    for (const m of outs) {
+      let addrs; try { addrs = JSON.parse(m.to_addrs); } catch (e) { continue; }
+      const next = [];
+      for (const a of addrs) {
+        if (String(a).toLowerCase() === raw) { if (hasMoved) for (const t of rawTargets) if (!next.includes(t)) next.push(t); else next.push(a); }
+        else next.push(a);
+      }
+      if (next.join(',') !== addrs.join(',')) { db.prepare('UPDATE messages SET to_addrs=? WHERE msg_id=?').run(JSON.stringify(next), m.msg_id); changed++; }
+    }
+    // interaction participants: per-thread signer when known, else every signature person
+    const ints = db.prepare('SELECT thread_id, participants FROM interactions WHERE user_sub=? AND participants LIKE ?').all(sub, '%' + raw + '%');
+    for (const i of ints) {
+      let parts; try { parts = JSON.parse(i.participants); } catch (e) { continue; }
+      const signer = threadSigner.get(i.thread_id);
+      const repl = signer ? [signer] : rawTargets;
+      const next = [];
+      for (const a of parts) {
+        if (String(a).toLowerCase() === raw) { for (const t of repl) if (!next.includes(t)) next.push(t); }
+        else next.push(a);
+      }
+      if (next.join(',') !== parts.join(',')) { db.prepare('UPDATE interactions SET participants=? WHERE user_sub=? AND thread_id=?').run(JSON.stringify(next), sub, i.thread_id); changed++; }
+    }
+  }
+  // rebuild every signature identity fresh from the rewritten messages
+  // (replace the row instead of adding to it, so counts stay exact)
+  for (const target of identities.keys()) db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, target);
+  if (hasMoved) for (const raw of SIGNATURE_CONTACT_FROM) db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, raw);
+  for (const [target, idn] of identities) {
+    const u = db.prepare('SELECT COUNT(*) n FROM messages WHERE user_sub=? AND from_addr=?').get(sub, target);
+    const o = user ? db.prepare('SELECT COUNT(*) n FROM messages WHERE user_sub=? AND from_addr=? AND to_addrs LIKE ?').get(sub, user.email, '%' + target + '%') : { n: 0 };
+    const last = db.prepare('SELECT MAX(internal_date) m FROM messages WHERE user_sub=? AND (from_addr=? OR (from_addr=? AND to_addrs LIKE ?))').get(sub, target, user ? user.email : '', '%' + target + '%');
+    const first = db.prepare('SELECT MIN(internal_date) m FROM messages WHERE user_sub=? AND (from_addr=? OR (from_addr=? AND to_addrs LIKE ?))').get(sub, target, user ? user.email : '', '%' + target + '%');
+    const threads = db.prepare('SELECT COUNT(*) n FROM interactions WHERE user_sub=? AND participants LIKE ?').get(sub, '%' + target + '%');
+    const now = Date.now();
+    db.prepare(`INSERT INTO contacts(user_sub,email,name,role,company,last_contact_at,first_seen_at,msgs_in,msgs_out,threads,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_sub,email) DO UPDATE SET
+      name=CASE WHEN length(excluded.name)>0 THEN excluded.name ELSE contacts.name END,
+      role=CASE WHEN length(excluded.role)>0 THEN excluded.role ELSE contacts.role END,
+      company=CASE WHEN length(excluded.company)>0 THEN excluded.company ELSE contacts.company END,
+      last_contact_at=MAX(contacts.last_contact_at,excluded.last_contact_at),
+      first_seen_at=CASE WHEN contacts.first_seen_at=0 THEN excluded.first_seen_at ELSE MIN(contacts.first_seen_at,excluded.first_seen_at) END,
+      msgs_in=contacts.msgs_in+excluded.msgs_in, msgs_out=contacts.msgs_out+excluded.msgs_out, threads=excluded.threads, updated=excluded.updated`)
+      .run(sub, target, idn.name, idn.role, idn.company, last.m || now, first.m || now, u.n, o.n, threads.n, now);
+    changed++;
+  }
+  console.log('signature contacts scan', sub, 'msgs', msgs.length, 'identities', [...identities.keys()].join(', '));
+  return changed;
+}
+function needsAttentionMap(sub) {
+  const wrote = userWroteSet(sub);
+  const now = Date.now();
+  const owes = new Set(), promised = new Set();
+  const opens = db.prepare('SELECT participants FROM interactions WHERE user_sub=? AND direction=? AND last_date>?').all(sub, 'in', now - 30 * 86400e3);
+  for (const o of opens) for (const e of JSON.parse(o.participants || '[]')) if (wrote.has(e)) owes.add(e);
+  const nexts = db.prepare('SELECT participants FROM interactions WHERE user_sub=? AND ai_next IS NOT NULL AND ai_next!=\'\'').all(sub);
+  for (const n of nexts) for (const e of JSON.parse(n.participants || '[]')) if (wrote.has(e)) promised.add(e);
+  const map = new Map();
+  for (const c of db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(sub)) {
+    if (!realContact(c, wrote)) continue;
+    const overdue = c.last_contact_at && c.last_contact_at < now - 30 * 86400e3;
+    if (overdue || owes.has(c.email) || promised.has(c.email)) map.set(c.email, overdue ? 'overdue' : owes.has(c.email) ? 'reply' : 'promise');
+  }
+  return map;
+}
+
+// ---------------- sync ----------------
+const syncing = new Set();
+function countStats(user) {
+  const c = db.prepare('SELECT COUNT(*) n FROM contacts WHERE user_sub=?').get(user.google_sub);
+  const i = db.prepare('SELECT COUNT(*) n FROM interactions WHERE user_sub=?').get(user.google_sub);
+  const stale = db.prepare('SELECT COUNT(*) n FROM contacts WHERE user_sub=? AND last_contact_at<?').get(user.google_sub, Date.now() - 30 * 86400e3);
+  const week = db.prepare('SELECT COUNT(*) n FROM interactions WHERE user_sub=? AND last_date>?').get(user.google_sub, Date.now() - 7 * 86400e3);
+  return { contacts: c.n, interactions: i.n, stale: stale.n, thisWeek: week.n };
+}
+function processMessage(sub, user, full) {
+  const h = headersOf(full);
+  const dateMs = Number(full.internalDate || (h.date ? Date.parse(h.date) : Date.now()));
+  const from = parseAddr(h.from);
+  const tos = addrsFrom(h.to), ccs = addrsFrom(h.cc || '');
+  const body = stripQuoted(bodyText(full.payload)) || (full.snippet || '');
+  // NOTE: emails from the signature-sender address are stored with their raw
+  // From address; applySignatureContacts() (run after every sync) reads the
+  // signature and becomes the contact, so role/company are never lost.
+  const subject = cleanSubject(h.subject);
+  db.prepare('INSERT OR IGNORE INTO messages(msg_id,user_sub,thread_id,internal_date,from_addr,from_name,to_addrs,subject,body,snippet) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(full.id, sub, full.threadId, dateMs, from.email, from.name, JSON.stringify([...tos, ...ccs].map(x => x.email)), subject, body.slice(0, 4000), full.snippet || '');
+  const others = [];
+  if (from.email && from.email !== user.email) others.push({ email: from.email, name: from.name });
+  for (const a of [...tos, ...ccs]) if (a.email && a.email !== user.email) others.push({ email: a.email, name: a.name });
+  for (const o of others) {
+    const dirIn = from.email === o.email;
+    const upd = db.prepare(`INSERT INTO contacts(user_sub,email,name,last_contact_at,first_seen_at,msgs_in,msgs_out,updated)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_sub,email) DO UPDATE SET
+      name=CASE WHEN length(excluded.name)>length(contacts.name) THEN excluded.name ELSE contacts.name END,
+      last_contact_at=MAX(contacts.last_contact_at,excluded.last_contact_at),
+      first_seen_at=CASE WHEN contacts.first_seen_at=0 THEN excluded.first_seen_at ELSE MIN(contacts.first_seen_at,excluded.first_seen_at) END,
+      msgs_in=contacts.msgs_in+excluded.msgs_in, msgs_out=contacts.msgs_out+excluded.msgs_out, updated=excluded.updated`);
+    upd.run(sub, o.email, o.name || o.email, dateMs, dateMs, dirIn ? 1 : 0, dirIn ? 0 : 1, Date.now());
+  }
+  const int = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND thread_id=?').get(sub, full.threadId);
+  const parts = JSON.stringify([...new Set([from.email, ...tos.map(x => x.email), ...ccs.map(x => x.email)].filter(Boolean))]);
+  if (int) {
+    db.prepare('UPDATE interactions SET subject=?, first_date=MIN(first_date,?), last_date=MAX(last_date,?), msg_count=msg_count+1, direction=?, participants=?, body=?, snippet=?, summarized_at=0, updated=? WHERE user_sub=? AND thread_id=?')
+      .run(subject, dateMs, dateMs, from.email === user.email ? 'out' : 'in', parts, body, full.snippet || '', Date.now(), sub, full.threadId);
+  } else {
+    db.prepare('INSERT INTO interactions(user_sub,thread_id,subject,first_date,last_date,msg_count,direction,participants,body,snippet,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(sub, full.threadId, subject, dateMs, dateMs, 1, from.email === user.email ? 'out' : 'in', parts, body, full.snippet || '', Date.now());
+  }
+  return true;
+}
+async function syncUser(sub, trigger, opts = {}) {
+  if (syncing.has(sub)) return { started: false, trigger };
+  syncing.add(sub);
+  const t0 = Date.now();
+  try {
+    const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
+    if (!user) throw new Error('user not found');
+    let newMsgs = 0, newThreads = 0, pageToken = '', budget = 300;
+    let q = 'in:anywhere -in:spam -in:trash';
+    while (!opts.sigOnly && budget > 0) {
+      const params = new URLSearchParams({ q, maxResults: '100' });
+      if (pageToken) params.set('pageToken', pageToken);
+      const list = await gmailFetch(sub, `/gmail/v1/users/me/messages?${params.toString()}`);
+      const batch = list.messages || [];
+      if (!batch.length) break;
+      let stop = false;
+      for (const m of batch) {
+        if (db.prepare('SELECT 1 FROM messages WHERE msg_id=?').get(m.id)) { stop = true; break; }
+        try {
+          const full = await gmailFetch(sub, `/gmail/v1/users/me/messages/${m.id}?format=full`);
+          processMessage(sub, user, full);
+          newMsgs++; budget--;
+          if (newMsgs % 50 === 0) console.log('sync', sub, 'progress', newMsgs);
+        } catch (e) { console.warn('skip msg', m.id, e.message); }
+      }
+      if (stop) break;
+      pageToken = list.nextPageToken || '';
+      if (!pageToken) break;
+    }
+    // targeted backfill: every email from the signature-sender address, even old ones
+    try {
+      const sigQ = SIGNATURE_CONTACT_FROM.map(a => 'from:' + a).join(' OR ');
+      let pt = '', sb = 100, stored = 0;
+      while (sb > 0) {
+        const params = new URLSearchParams({ q: sigQ, maxResults: '100' });
+        if (pt) params.set('pageToken', pt);
+        const list = await gmailFetch(sub, `/gmail/v1/users/me/messages?${params.toString()}`);
+        const batch = list.messages || [];
+        if (!batch.length) break;
+        for (const m of batch) {
+          if (db.prepare('SELECT 1 FROM messages WHERE msg_id=?').get(m.id)) { stored++; continue; }
+          try {
+            const full = await gmailFetch(sub, `/gmail/v1/users/me/messages/${m.id}?format=full`);
+            processMessage(sub, user, full);
+            newMsgs++; sb--;
+          } catch (e) { console.warn('backfill skip', m.id, e.message); }
+        }
+        pt = list.nextPageToken || '';
+        if (!pt) break;
+      }
+      if (stored || newMsgs) console.log('signature backfill', sub, 'stored', newMsgs, 'already', stored);
+    } catch (e) { console.warn('signature backfill failed', sub, e.message); }
+    const t1 = Date.now();
+    console.log('sync fetched', newMsgs, 'messages in', ((t1 - t0) / 1000).toFixed(1), 's');
+    db.prepare(`UPDATE contacts SET threads=(SELECT COUNT(*) FROM interactions i WHERE i.user_sub=contacts.user_sub AND i.participants LIKE '%'||contacts.email||'%') WHERE user_sub=?`).run(sub);
+    await summarizePending(sub);
+    try { await applySignatureContacts(sub); } catch (e) { console.warn('signature contacts failed', sub, e.message); }
+    db.prepare('UPDATE users SET last_sync=?, sync_error=NULL WHERE google_sub=?').run(Date.now(), sub);
+    const st = countStats(user);
+    console.log('sync done', sub, JSON.stringify(st));
+    return { started: true, newMsgs, newThreads, ...st, trigger };
+  } catch (e) {
+    console.error('sync failed', sub, e.message);
+    db.prepare('UPDATE users SET sync_error=? WHERE google_sub=?').run(String(e.message || e).slice(0, 300), sub);
+    return { started: true, error: String(e.message || e) };
+  } finally { syncing.delete(sub); }
+}
+function startSync(sub, trigger) { if (!syncing.has(sub)) syncUser(sub, trigger).catch(e => console.error('sync async', e.message)); }
+// periodic refresh: every 20 min, sync users whose data is older than 6h (app must be alwaysOn)
+setInterval(() => {
+  const users = db.prepare('SELECT google_sub FROM users').all();
+  for (const u of users) {
+    const row = db.prepare('SELECT last_sync FROM users WHERE google_sub=?').get(u.google_sub);
+    if (!row || Date.now() - (row.last_sync || 0) > 6 * 3600e3) startSync(u.google_sub, 'schedule');
+  }
+}, 20 * 60e3);
+
+// ---------------- AI analysis ----------------
+async function summarizePending(sub) {
+  if (!aiReady()) return;
+  const rows = db.prepare('SELECT thread_id, subject, body, last_date, participants FROM interactions WHERE user_sub=? AND summarized_at=0 ORDER BY last_date DESC LIMIT 8').all(sub);
+  if (!rows.length) return;
+  const payload = rows.map(r => ({ thread_id: r.thread_id, subject: r.subject, body: (r.body || '').slice(0, 1200), date: new Date(r.last_date).toISOString().slice(0, 10) }));
+  const sys = 'You summarize email threads for a personal CRM. Return ONLY JSON: {"items":[{"thread_id":"<exact id>","summary":"one or two sentences: what was discussed and any decision","topics":["<3-6 short topic tags>"],"next_action":"<one concrete follow-up owed by anyone, or null>"}]}. If a thread has no meaningful content use summary:"Brief exchange." and topics:[].';
+  try {
+    const j = await aiJSON(sys, JSON.stringify(payload));
+    const items = Array.isArray(j) ? j : j.items;
+    for (const it of (items || [])) {
+      if (!it || !it.thread_id) continue;
+      const row = rows.find(r => r.thread_id === it.thread_id);
+      if (!row) continue;
+      db.prepare('UPDATE interactions SET ai_summary=?, ai_topics=?, ai_next=?, summarized_at=? WHERE user_sub=? AND thread_id=?')
+        .run(String(it.summary || '').slice(0, 600), JSON.stringify(it.topics || []), it.next_action ? String(it.next_action).slice(0, 400) : null, Date.now(), sub, it.thread_id);
+    }
+    console.log('AI summarized', items.length, 'threads for', sub);
+  } catch (e) { console.warn('AI summarize failed', sub, e.message); }
+}
+async function contactProfile(user, contact, interactions) {
+  const sample = interactions.slice(0, 12).map(i => ({ date: new Date(i.last_date).toISOString().slice(0, 10), subject: i.subject, summary: i.ai_summary || i.snippet || '', topics: i.ai_topics ? JSON.parse(i.ai_topics) : [] }));
+  const sys = 'You build contact profiles for a personal CRM from email history. Return ONLY JSON: {"company":"company or organization, or null","role":"their likely role/title, or null","rel_type":"one of client | vendor | partner | colleague | mentor | investor | friend | recruiter | other","summary":"2-3 sentences: who they are and the nature of the relationship","tags":["<3-6 short tags>"]}. Be conservative; use null when unknown.';
+  const j = await aiJSON(sys, JSON.stringify({ name: contact.name, email: contact.email, interactions: sample }));
+  return j;
+}
+async function relationshipInsight(user, contact) {
+  const hist = db.prepare('SELECT subject, ai_summary, ai_topics, last_date, direction FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 10').all(user.google_sub, `%${contact.email}%`);
+  const sys = 'You are a relationship analyst for a personal CRM. From the email history, return ONLY JSON: {"health":"one sentence on the current state of the relationship","strengths":["..."],"risks":["..."],"next_step":"one concrete, natural way to stay connected, or null","score_delta":<integer -10..10 adjusting the base score>}. Be specific and human.';
+  const j = await aiJSON(sys, JSON.stringify({ name: contact.name, email: contact.email, last_contact_days: relDays(contact.last_contact_at), history: hist.map(h => ({ date: new Date(h.last_date).toISOString().slice(0, 10), subject: h.subject, summary: h.ai_summary || '', direction: h.direction })) }));
+  return j;
+}
+function scoreContact(c) {
+  let s = 0;
+  if (c.last_contact_at) { const d = relDays(c.last_contact_at); s += d <= 7 ? 38 : d <= 30 ? 30 : d <= 90 ? 18 : 8; }
+  s += Math.min(25, (c.msgs_in + c.msgs_out) / 2);
+  if (c.msgs_in > 0 && c.msgs_out > 0) s += 15;
+  s += Math.min(12, c.threads * 2);
+  return Math.max(5, Math.min(98, Math.round(s)));
+}
+function computeScores(sub) {
+  const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(sub);
+  for (const c of rows) {
+    const s = scoreContact(c);
+    db.prepare('UPDATE contacts SET score=? WHERE user_sub=? AND email=?').run(s, sub, c.email);
+  }
+  return rows.length;
+}
+async function dashboardBrief(user) {
+  const wrote = userWroteSet(user.google_sub);
+  const attn = needsAttentionMap(user.google_sub);
+  const attnRows = db.prepare('SELECT name,email,last_contact_at,company,rel_type FROM contacts WHERE user_sub=?').all(user.google_sub)
+    .filter(c => attn.has(c.email)).sort((a, b) => (a.last_contact_at || 0) - (b.last_contact_at || 0)).slice(0, 8);
+  const recent = realInteractions(user.google_sub, wrote).sort((a, b) => b.last_date - a.last_date).slice(0, 5)
+    .map(r => ({ subject: r.subject, summary: r.ai_summary || '' }));
+  if (!aiReady()) return 'AI analysis is not configured.';
+  const sys = 'You are a network intelligence analyst. Write 3-4 concise, warm sentences (no headings, no bullets, no markdown) for a personal CRM dashboard: what is happening in the person\'s professional network right now, who needs attention (only ever people from the needs_attention list), and one gentle suggested priority. Never invent names; only use what is provided.';
+  const j = await callAI(sys, JSON.stringify({ needs_attention: attnRows.map(s => ({ name: s.name, company: s.company, rel_type: s.rel_type, last_contact_days: relDays(s.last_contact_at) })), recent }), 2);
+  return String(j).replace(/^```|```$/g, '').trim();
+}
+
+// ---------------- HTTP ----------------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+function send(res, code, body, type = 'text/plain; charset=utf-8') { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); }
+function readBody(req) { return new Promise((res, rej) => { let b = ''; req.on('data', c => { b += c; if (b.length > 1e6) { rej(new Error('too big')); req.destroy(); } }); req.on('end', () => res(b)); req.on('error', rej); }); }
+function html() { return fs.readFileSync(path.join(__dirname, 'public', 'index.html')); }
+function b64url(s) { return Buffer.from(s).toString('base64url'); }
+function unb64url(s) { try { return Buffer.from(s, 'base64url').toString('utf8'); } catch (e) { return ''; } }
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://x');
+  try {
+    if (u.pathname === '/' || u.pathname === '/index.html') return send(res, 200, html(), 'text/html; charset=utf-8');
+    if (u.pathname === '/app.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'app.js')), MIME['.js']);
+    if (u.pathname === '/styles.css') return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'styles.css')), MIME['.css']);
+
+    if (u.pathname === '/api/state' && req.method === 'GET') {
+      const user = sessionUser(req);
+      if (user && Date.now() - (user.last_sync || 0) > 12 * 3600e3) startSync(user.google_sub, 'onopen');
+      return send(res, 200, JSON.stringify({ oauthConfigured: oauthConfigured(), aiReady: aiReady(), user, syncing: user ? syncing.has(user.google_sub) : false, now: Date.now() }));
+    }
+    if (u.pathname === '/api/auth/url' && req.method === 'GET') {
+      if (!oauthConfigured()) return send(res, 400, JSON.stringify({ error: 'Google login is not configured yet.' }));
+      const st = crypto.randomBytes(16).toString('hex');
+      const state = b64url(JSON.stringify({ dest: 'decorum', s: st }));
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'set-cookie': `${STATE_COOKIE}=${st}; Path=/; HttpOnly; ${COOKIE_SECURE ? 'Secure; ' : ''}SameSite=Lax; Max-Age=3600` });
+      return res.end(JSON.stringify({ url: authUrl(state) }));
+    }
+    if (u.pathname === '/api/auth/google' && req.method === 'GET') {
+      if (!oauthConfigured()) return send(res, 400, JSON.stringify({ error: 'Google login is not configured yet.' }));
+      const s = crypto.randomBytes(16).toString('hex');
+      const state = b64url(JSON.stringify({ dest: 'decorum', s }));
+      res.writeHead(302, { location: authUrl(state), 'set-cookie': `${STATE_COOKIE}=${s}; Path=/; HttpOnly; ${COOKIE_SECURE ? 'Secure; ' : ''}SameSite=Lax; Max-Age=3600` }); return res.end();
+    }
+    if (u.pathname === '/api/auth/callback' && req.method === 'GET') {
+      console.log('callback hit', 'code=', Boolean(u.searchParams.get('code')), 'error=', u.searchParams.get('error') || '-');
+      if (u.searchParams.get('error')) { res.writeHead(302, { location: '/?login_error=' + encodeURIComponent(u.searchParams.get('error')) }); return res.end(); }
+      const code = u.searchParams.get('code');
+      if (!code) { res.writeHead(302, { location: '/?login_error=missing_code' }); return res.end(); }
+      const raw = u.searchParams.get('state') || '';
+      let csrf = '';
+      try { const st = JSON.parse(unb64url(raw)); if (st && st.s) csrf = st.s; } catch (e) {}
+      const saved = getCookie(req, STATE_COOKIE);
+      if (!csrf || !saved || csrf !== saved) { res.writeHead(302, { location: '/?login_error=state_mismatch' }); return res.end(); }
+      let info;
+      try { info = await exchangeCode(code); }
+      catch (e) { console.error('login failed', e.message); res.writeHead(302, { location: '/?login_error=' + encodeURIComponent('token_exchange') }); return res.end(); }
+      const token = crypto.randomBytes(24).toString('hex');
+      db.prepare('INSERT INTO sessions(token,google_sub,created) VALUES(?,?,?)').run(token, info.sub, Date.now());
+      console.log('login ok for', info.email);
+      startSync(info.sub, 'login');
+      res.writeHead(302, { location: '/', 'set-cookie': [sessionCookie(token), `${STATE_COOKIE}=; Path=/; Max-Age=0`] }); return res.end();
+    }
+    if (u.pathname === '/api/auth/logout' && req.method === 'POST') {
+      const t = getCookie(req, SESSION_COOKIE);
+      if (t) db.prepare('DELETE FROM sessions WHERE token=?').run(t);
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': `${SESSION_COOKIE}=; Path=/; HttpOnly; ${COOKIE_SECURE ? 'Secure; ' : ''}SameSite=Lax; Max-Age=0` });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    const user = sessionUser(req);
+    if (!user && u.pathname.startsWith('/api/')) return send(res, 401, JSON.stringify({ error: 'Not signed in.' }));
+
+    if (u.pathname === '/api/sync' && req.method === 'POST') {
+      if (syncing.has(user.google_sub)) return send(res, 200, JSON.stringify({ started: false, syncing: true }));
+      const out = await syncUser(user.google_sub, 'manual');
+      return send(res, 200, JSON.stringify(out));
+    }
+    if (u.pathname === '/api/dashboard' && req.method === 'GET') {
+      computeScores(user.google_sub);
+      const wrote = userWroteSet(user.google_sub);
+      const attn = needsAttentionMap(user.google_sub);
+      const real = realInteractions(user.google_sub, wrote);
+      const now = Date.now();
+      const realContacts = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(user.google_sub).filter(c => realContact(c, wrote));
+      const st = { contacts: realContacts.length, interactions: real.length, stale: attn.size, thisWeek: real.filter(i => i.last_date > now - 7 * 86400e3).length };
+      const staleRows = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(user.google_sub)
+        .filter(c => attn.has(c.email))
+        .sort((a, b) => (a.last_contact_at || 0) - (b.last_contact_at || 0))
+        .map(c => ({ ...decorate(c), needs_attention: true, needs_reason: attn.get(c.email) }));
+      const recent = real.slice().sort((a, b) => b.last_date - a.last_date).slice(0, 6).map(i => ({
+        subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'),
+        last_date: i.last_date, direction: i.direction, participants: JSON.parse(i.participants || '[]'), msg_count: i.msg_count,
+      }));
+      let brief = null;
+      const cached = u.searchParams.get('brief') === 'refresh' ? null : db.prepare('SELECT v FROM kv WHERE k=?').get('brief_' + user.google_sub);
+      if (cached && Date.now() - Number(cached.v.split('|')[0]) < 6 * 3600e3) brief = cached.v.split('|')[1];
+      else if (aiReady()) {
+        try { brief = await dashboardBrief(user); db.prepare('INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run('brief_' + user.google_sub, Date.now() + '|' + brief); }
+        catch (e) { console.warn('brief failed', e.message); }
+      }
+      return send(res, 200, JSON.stringify({ stats: st, brief, stale: staleRows, recent, aiReady: aiReady() }));
+    }
+    if (u.pathname === '/api/contacts' && req.method === 'GET') {
+      computeScores(user.google_sub);
+      const wroteC = userWroteSet(user.google_sub);
+      const q = (u.searchParams.get('q') || '').trim().toLowerCase();
+      let rows;
+      if (q) rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND (lower(name) LIKE ? OR lower(email) LIKE ? OR lower(company) LIKE ? OR lower(rel_type) LIKE ?) ORDER BY last_contact_at DESC').all(user.google_sub, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+      else rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC').all(user.google_sub);
+      const attnC = needsAttentionMap(user.google_sub);
+      return send(res, 200, JSON.stringify(rows.filter(c => realContact(c, wroteC)).map(c => ({ ...decorate(c), needs_attention: Boolean(attnC.get(c.email)) }))));
+    }
+    if (u.pathname === '/api/contacts/by-email' && req.method === 'GET') {
+      const email = (u.searchParams.get('email') || '').toLowerCase();
+      const c = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
+      if (!c) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
+      const attnB = needsAttentionMap(user.google_sub);
+      return send(res, 200, JSON.stringify({ ...decorate(c), needs_attention: Boolean(attnB.get(c.email)) }));
+    }
+    if (u.pathname === '/api/contacts/detail' && req.method === 'GET') {
+      const email = (u.searchParams.get('email') || '').toLowerCase();
+      const c = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
+      if (!c) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
+      const hist = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(user.google_sub, `%${email}%`);
+      const needProfile = !c.ai_profile_at || Date.now() - c.ai_profile_at > 7 * 86400e3;
+      let insight = null;
+      if (aiReady() && (!c.ai_insight_at || Date.now() - c.ai_insight_at > 7 * 86400e3)) {
+        try { const ins = await relationshipInsight(user, c); insight = ins; db.prepare('UPDATE contacts SET ai_insight=?, ai_insight_at=? WHERE user_sub=? AND email=?').run(JSON.stringify(ins), Date.now(), user.google_sub, email); }
+        catch (e) { console.warn('insight failed', e.message); }
+      }
+      if (aiReady() && needProfile) {
+        try { const p = await contactProfile(user, c, hist); db.prepare('UPDATE contacts SET company=?, role=?, rel_type=?, ai_summary=?, tags=?, ai_profile_at=? WHERE user_sub=? AND email=?').run(p.company || null, p.role || null, p.rel_type || null, p.summary || null, JSON.stringify(p.tags || []), Date.now(), user.google_sub, email); c.company = p.company || c.company; c.role = p.role || c.role; c.rel_type = p.rel_type || c.rel_type; c.ai_summary = p.summary || c.ai_summary; c.tags = JSON.stringify(p.tags || []); }
+        catch (e) { console.warn('profile failed', e.message); }
+      }
+      if (c.ai_insight && !insight) insight = JSON.parse(c.ai_insight);
+      const attnD = needsAttentionMap(user.google_sub);
+      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)) }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
+    }
+    if (u.pathname === '/api/suggestions' && req.method === 'GET') {
+      // engine suggestions: rebuilt from current data, persisted so Done works
+      const eng = [];
+      const stale = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND last_contact_at<? ORDER BY last_contact_at ASC LIMIT 10').all(user.google_sub, Date.now() - 30 * 86400e3);
+      for (const c of stale) eng.push({ contact_email: c.email, kind: 'reconnect', text: `Reconnect with ${c.name || c.email} — last heard from ${relDays(c.last_contact_at)} days ago.` });
+      const nexts = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND ai_next IS NOT NULL AND ai_next!=\'\' ORDER BY last_date DESC LIMIT 10').all(user.google_sub);
+      for (const i of nexts) eng.push({ contact_email: null, kind: 'followup', text: `Follow up: ${i.ai_next}` });
+      const now = Date.now();
+      const sigs = [];
+      for (const e of eng) {
+        const sig = crypto.createHash('sha1').update(user.google_sub + '|' + e.kind + '|' + e.contact_email + '|' + e.text).digest('hex');
+        sigs.push(sig);
+        db.prepare('INSERT OR IGNORE INTO suggestions(user_sub,contact_email,kind,text,created,sig) VALUES(?,?,?,?,?,?)').run(user.google_sub, e.contact_email, e.kind, e.text.slice(0, 400), now, sig);
+      }
+      const placeholders = sigs.map(() => '?').join(',');
+      if (sigs.length) db.prepare(`DELETE FROM suggestions WHERE user_sub=? AND kind IN ('reconnect','followup') AND done=0 AND sig NOT IN (${placeholders})`).run(user.google_sub, ...sigs);
+      const rows = db.prepare("SELECT * FROM suggestions WHERE user_sub=? AND kind IN ('reconnect','followup','ai') ORDER BY done ASC, id DESC LIMIT 18").all(user.google_sub);
+      return send(res, 200, JSON.stringify(rows.map(s => ({ id: s.id, contact_email: s.contact_email, kind: s.kind, text: s.text, done: s.done, created: s.created, ai: s.kind === 'ai' }))));
+    }
+    if (u.pathname === '/api/suggestions/regenerate' && req.method === 'POST') {
+      const sys = 'You suggest actions for a personal CRM. Return ONLY JSON: {"suggestions":[{"text":"one concrete suggestion for staying connected with someone in this network","contact_email":"the person\'s email if this suggestion names one, else null","kind":"reconnect | followup | idea"}]} with exactly 3 items. Make them specific and low-effort.';
+      const top = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC LIMIT 8').all(user.google_sub);
+      const j = await aiJSON(sys, JSON.stringify(top.map(c => ({ name: c.name, email: c.email, company: c.company, rel_type: c.rel_type, last_contact_days: relDays(c.last_contact_at) }))), 2);
+      db.prepare('DELETE FROM suggestions WHERE user_sub=? AND kind=?').run(user.google_sub, 'ai');
+      for (const s of (j.suggestions || [])) db.prepare('INSERT INTO suggestions(user_sub,contact_email,kind,text,created) VALUES(?,?,?,?,?)').run(user.google_sub, s.contact_email || null, s.kind || 'idea', String(s.text || '').slice(0, 400), Date.now());
+      const out = db.prepare('SELECT * FROM suggestions WHERE user_sub=? AND kind=? ORDER BY id DESC').all(user.google_sub, 'ai');
+      return send(res, 200, JSON.stringify(out.map(s => ({ id: s.id, contact_email: s.contact_email, kind: s.kind, text: s.text, done: s.done, created: s.created, ai: true }))));
+    }
+    if (u.pathname.startsWith('/api/suggestions/') && req.method === 'POST') {
+      const id = Number(u.pathname.split('/')[3]);
+      const b = JSON.parse(await readBody(req));
+      const owned = db.prepare('SELECT id FROM suggestions WHERE id=? AND user_sub=?').get(id, user.google_sub);
+      if (!owned) return send(res, 404, JSON.stringify({ error: 'Not found.' }));
+      if (b.action === 'done') db.prepare('UPDATE suggestions SET done=1 WHERE id=?').run(id);
+      if (b.action === 'undone') db.prepare('UPDATE suggestions SET done=0 WHERE id=?').run(id);
+      return send(res, 200, JSON.stringify({ ok: true }));
+    }
+    return send(res, 404, 'not found');
+  } catch (e) {
+    console.error('route error', u.pathname, e);
+    send(res, 500, JSON.stringify({ error: String(e.message || e) }));
+  }
+});
+
+function decorate(c) {
+  return { ...c, tags: JSON.parse(c.tags || '[]'), last_contact_days: c.last_contact_at ? relDays(c.last_contact_at) : null, score: c.score || scoreContact(c) };
+}
+
+const PORT = process.env.PORT || 3001;
+server.listen(PORT, () => console.log('Decorum listening on', PORT));
+setTimeout(() => {
+  const users = db.prepare('SELECT google_sub FROM users').all();
+  for (const u of users) {
+    applySignatureContacts(u.google_sub).catch(e => console.warn('signature contacts startup failed', u.google_sub, e.message));
+    if (!syncing.has(u.google_sub)) syncUser(u.google_sub, 'sig-backfill', { sigOnly: true }).catch(e => console.warn('signature backfill startup failed', u.google_sub, e.message));
+  }
+}, 1500);

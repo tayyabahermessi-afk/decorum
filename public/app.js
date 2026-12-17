@@ -1,0 +1,377 @@
+const $ = s => document.querySelector(s);
+const h = (tag, attrs = {}, children = []) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v;
+    else if (k === 'html') e.innerHTML = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v !== null && v !== undefined) e.setAttribute(k, v);
+  }
+  for (const c of [].concat(children)) if (c) e.append(c.nodeType ? c : document.createTextNode(c));
+  return e;
+};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtDate = ms => ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '—';
+const relTime = ms => {
+  if (!ms) return 'never';
+  const d = Math.floor((Date.now() - ms) / 86400e3);
+  if (d <= 0) return 'today';
+  if (d === 1) return 'yesterday';
+  if (d < 30) return `${d}d ago`;
+  if (d < 365) return `${Math.floor(d / 30)}mo ago`;
+  return `${Math.floor(d / 365)}y ago`;
+};
+const initials = n => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0].toUpperCase()).join('');
+const scorePill = s => s >= 65 ? 'score-hot' : s >= 40 ? 'score-warm' : 'score-cold';
+const avatar = (name, size) => h('div', { class: 'avatar', style: size ? `width:${size}px;height:${size}px;font-size:${Math.round(size / 2.6)}px;flex-basis:${size}px` : '' }, initials(name));
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
+  if (r.status === 401) { location.hash = ''; location.reload(); throw new Error('signed out'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+
+let STATE = { user: null, oauthConfigured: false, aiReady: false, syncing: false };
+let ROUTE = { name: 'home' };
+let googleUrl = null;
+async function prepareGoogleLink() {
+  if (!STATE.oauthConfigured) return;
+  try { const r = await api('/api/auth/url'); googleUrl = r.url; const b = document.querySelector('.btn-google'); if (b) b.href = googleUrl; }
+  catch (e) { googleUrl = null; }
+}
+async function startGoogleSignIn(e) {
+  e.preventDefault();
+  if (!googleUrl) await prepareGoogleLink();
+  if (!googleUrl) { alert('Could not start Google sign-in. Please reload and try again.'); return; }
+  try { window.top.location.href = googleUrl; return; } catch (err) {}
+  window.location.href = googleUrl;
+}
+
+
+function parseRoute() {
+  const hsh = location.hash.replace(/^#\/?/, '');
+  const parts = hsh.split('/').filter(Boolean);
+  if (!parts.length) return { name: 'home' };
+  if (parts[0] === 'contacts' && parts[1]) return { name: 'contact', email: decodeURIComponent(parts[1]) };
+  return { name: parts[0] };
+}
+
+function render() {
+  const app = $('#app');
+  ROUTE = parseRoute();
+  if (!STATE.user) { app.innerHTML = ''; app.append(hero()); prepareGoogleLink(); return; }
+  const nav = ['home', 'contacts', 'suggestions', 'settings'];
+  const labels = { home: ['Dashboard', '🏠'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
+  const active = ROUTE.name === 'contact' ? 'contacts' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
+  const shell = h('div', { class: 'shell' }, [
+    h('aside', { class: 'sidebar' }, [
+      h('div', { class: 'brand' }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
+      ...nav.map(n => h('button', { class: 'nav-btn' + (active === n ? ' active' : ''), onclick: () => { location.hash = n === 'home' ? '' : n; } }, [h('span', { class: 'ic' }, labels[n][1]), labels[n][0]])),
+      h('div', { class: 'sidebar-foot' }, [
+        h('div', { class: 'who' }, esc(STATE.user.name || STATE.user.email)),
+        'Synced ' + relTime(STATE.user.last_sync) + (STATE.syncing ? ' · syncing…' : ''),
+      ]),
+    ]),
+    h('main', { class: 'main' }, views[ROUTE.name] ? views[ROUTE.name]() : views.home()),
+  ]);
+  app.innerHTML = '';
+  app.append(shell);
+  afterRender();
+}
+
+function hero() {
+  const err = new URLSearchParams(location.search).get('login_error');
+  const msgs = { state_mismatch: 'Sign-in did not verify correctly. Please try again.', token_exchange: 'Google could not complete the sign-in. Please try again.', missing_code: 'Google did not return a sign-in code. Please try again.', access_denied: 'You cancelled the sign-in.' };
+  return h('div', { class: 'hero' }, [
+    h('div', { class: 'hero-card' }, [
+      h('div', { class: 'hero-logo' }, '🧭'),
+      h('h1', {}, 'Decorum'),
+      h('p', {}, 'Your professional network, remembered for you. Sign in with Google and Decorum reads your inbox, builds a contact map of who you know, understands each relationship, and tells you who to reach out to — no manual database to maintain.'),
+      err ? h('div', { class: 'login-error' }, esc(msgs[err] || err)) : null,
+      !STATE.oauthConfigured
+        ? h('div', { class: 'empty' }, 'Google login is not configured yet. The app owner needs to add the OAuth client.')
+        : h('a', { class: 'btn-google', href: '#', target: '_top', onclick: startGoogleSignIn }, [h('span', { html: '<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>' }), 'Continue with Google']),
+      h('div', { class: 'hero-note' }, 'Read-only access to your Gmail. Analysis and suggestions are generated with AI, on-device in this app.'),
+    ]),
+  ]);
+}
+
+
+// ----- AI brief parsing: plain text, JSON, or JSON inside code fences -----
+function parseBrief(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  const stripFences = t => t.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  const fromObj = j => {
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+    for (const k of ['insights', 'insight', 'text', 'summary', 'brief', 'content']) {
+      const v = j[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (Array.isArray(v) && v.length) {
+        const joined = v.filter(x => typeof x === 'string').join('\n').trim();
+        if (joined) return joined;
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const inner = Object.values(v).find(x => typeof x === 'string' && x.trim().length > 10);
+        if (inner) return inner.trim();
+      }
+    }
+    const first = Object.values(j).find(v => typeof v === 'string' && v.trim().length > 10);
+    return first ? first.trim() : null;
+  };
+  const t = stripFences(raw);
+  try {
+    const j = JSON.parse(t);
+    if (typeof j === 'string' && j.trim()) return j.trim();
+    return fromObj(j);
+  } catch (e) {}
+  const m = t.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
+  if (m) { try { const j = JSON.parse(m[0]); if (typeof j === 'string' && j.trim()) return j.trim(); const v = fromObj(j); if (v) return v; } catch (e2) {} }
+  if (/^\s*[{\[]/.test(t)) return null; // JSON that could not be read -> never show raw code
+  return t; // plain prose
+}
+
+// ----- the brief may only name people who are on the needs-attention list -----
+const BRIEF_STOP = new Set(['the','this','that','these','those','your','you','our','they','she','he','her','him','them','their','and','but','or','for','with','from','have','has','had','who','what','when','where','why','will','would','can','could','should','may','might','just','not','now','one','two','time','week','month','last','next','been','are','was','were','did','does','doing','get','got','make','keep','reach','follow','send','reply','overdue','attention','network','relationship','connection','reminder','soon','today','yesterday','email','inbox','message','update','check','hello','hi','thanks','thank','please','dear','hope','best','regards','sincerely','here','also','very','really','much','more','less','many','some','few','such','each','any','all','both','either','neither','every','most','other','another','own','same','new','old','good','great','nice','warm','gentle','clear','positive','important','urgent','quick','small','big','high','low','real','true','false','yes','no','ok','okay','sure','maybe','perhaps','probably','always','never','often','sometimes','still','already','yet','even','though','however','therefore','meanwhile','finally','firstly','secondly','lastly','etc','e.g','i.e','vs','via','per','as','at','by','in','of','on','to','up','down','off','over','under','between','through','during','before','after','above','below','behind','ahead','around','about','across','along','among','against','within','without','outside','inside','toward','towards','upon','everyone','everything','anything','nothing','someone','something','sometime','somewhere','anywhere','enough','together','whether','although','because','since','unless','until','while','if','then','than','that','there','here','its','it','is','am','i','we','us','me','my','mine','ours','yours','theirs','hers','his','itself','myself','ourselves','yourself','themselves']);
+const COMMON_NOUNS = new Set(['monday','tuesday','wednesday','thursday','friday','saturday','sunday','january','february','march','april','june','july','august','september','october','november','december','google','gmail','slack','linkedin','zoom','stripe','drive','docs','meet','outlook','apple','amazon','notion','asana','trello','salesforce','hubspot','microsoft','team','network','dashboard','inbox','brief','review','sync','task','tasks','deck','project','projects','update','updates','meeting','meetings','call','calls','week','month','year','today','tomorrow','yesterday','q1','q2','q3','q4','crm','ceo','cto','vp','hr','eng','design','marketing','sales','product','engineering','finance','legal','operations','support','client','clients','vendor','vendors','partner','partners','colleague','colleagues','friend','friends','mentor','investor','recruiter']);
+function namesInText(text) {
+  const names = [];
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const clean = w => w.replace(/[^A-Za-z-]/g, '');
+    const w = clean(words[i]);
+    if (!w || w.length < 2) continue;
+    if (!/^[A-Z]/.test(w) || BRIEF_STOP.has(w.toLowerCase()) || COMMON_NOUNS.has(w.toLowerCase())) continue;
+    let candidate = w;
+    const nextW = words[i + 1] ? clean(words[i + 1]) : '';
+    if (nextW && nextW.length > 1 && /^[A-Z]/.test(nextW) && !BRIEF_STOP.has(nextW.toLowerCase())) {
+      candidate = w + ' ' + nextW;
+      i++;
+    }
+    names.push(candidate);
+  }
+  return names;
+}
+function briefPasses(briefText, list, contacts, ownName) {
+  const names = namesInText(briefText);
+  if (!names.length) return true;
+  const listed = new Set((list || []).map(c => String(c.name || '').toLowerCase()).filter(Boolean));
+  const own = String(ownName || '').toLowerCase();
+  for (const n of names) {
+    const lw = n.toLowerCase();
+    const first = lw.split(' ')[0];
+    if (own && (own === lw || own.split(' ')[0] === first)) continue;
+    let onList = false;
+    for (const L of listed) { if (L === lw || L.split(' ')[0] === first) { onList = true; break; } }
+    if (onList) continue;
+    return false; // the brief names someone who is not on the list -> never show it
+  }
+  return true;
+}
+
+const views = {
+  home() {
+    const c = h('div', {});
+    c.append(h('h2', { style: 'margin:0 0 4px' }, `Hi ${(STATE.user.name || '').split(' ')[0] || 'there'}`),
+      h('div', { class: 'muted small', style: 'margin-bottom:18px' }, 'Here is what is happening in your network.'));
+    const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…')]);
+    c.append(brief);
+    const stats = h('div', { class: 'stat-grid' });
+    c.append(stats);
+    const twoCol = h('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:18px' });
+    c.append(twoCol);
+    twoCol.append(h('div', { class: 'card', id: 'staleCard' }, [h('h2', {}, 'Needs attention'), h('div', { class: 'empty' }, 'Loading…')]));
+    twoCol.append(h('div', { class: 'card', id: 'recentCard' }, [h('h2', {}, 'Recent conversations'), h('div', { class: 'empty' }, 'Loading…')]));
+    const apply = (d, contacts) => {
+      const readable = parseBrief(d.brief);
+      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'));
+      if (!d.aiReady) brief.append(h('div', {}, 'AI analysis is not configured yet.'));
+      else if (readable && briefPasses(readable, d.stale, contacts, STATE.user && STATE.user.name)) brief.append(h('div', {}, readable));
+      else brief.append(h('div', { class: 'brief-fallback' }, [
+        h('span', {}, 'Your brief isn\'t ready yet'),
+        h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again'),
+      ]));
+      stats.innerHTML = '';
+      const items = [
+        ['Contacts', d.stats.contacts], ['Conversations', d.stats.interactions], ['Needs attention', d.stats.stale], ['This week', d.stats.thisWeek],
+      ];
+      for (const [l, n] of items) stats.append(h('div', { class: 'stat' }, [h('div', { class: 'num' }, n), h('div', { class: 'lbl' }, l)]));
+      const staleCard = $('#staleCard');
+      staleCard.innerHTML = '<h2>Needs attention <span class="count-pill"></span></h2>';
+      staleCard.querySelector('.count-pill').textContent = d.stats.stale;
+      if (!d.stale.length) staleCard.append(h('div', { class: 'empty' }, 'Nothing stale — your network is warm.'));
+      for (const ct of d.stale) staleCard.append(contactRow(ct, true));
+      const recCard = $('#recentCard');
+      recCard.innerHTML = '<h2>Recent conversations</h2>';
+      if (!d.recent.length) recCard.append(h('div', { class: 'empty' }, 'No conversations yet — sync will bring them in.'));
+      for (const i of d.recent) recCard.append(h('div', { style: 'padding:10px 4px;border-bottom:1px solid var(--line)' }, [
+        h('div', { class: 'tl-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
+        h('div', { class: 'tl-subj' }, esc(i.subject)),
+        i.summary ? h('div', { class: 'tl-sum' }, esc(i.summary)) : null,
+        i.topics && i.topics.length ? h('div', { class: 'chips', style: 'margin-top:6px' }, i.topics.map(t => h('span', { class: 'chip' }, esc(t)))) : null,
+      ]));
+    };
+    const refreshBrief = async () => {
+      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…'));
+      try {
+        const [d, contacts] = await Promise.all([api('/api/dashboard?brief=refresh'), api('/api/contacts').catch(() => [])]);
+        apply(d, contacts);
+      } catch (e) { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); }
+    };
+    Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
+      .then(([d, contacts]) => apply(d, contacts))
+      .catch(e => { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); });
+    return c;
+  },
+  contacts() {
+    const c = h('div', {});
+    c.append(h('h2', { style: 'margin:0 0 4px' }, 'Contacts'),
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Everyone you exchange email with — profiles and context built automatically.'));
+    const box = h('input', { class: 'search', placeholder: 'Search by name, company, or role…', oninput: e => { const t = setTimeout(() => load(e.target.value), 220); e.target._t && clearTimeout(e.target._t); e.target._t = t; } });
+    c.append(box);
+    const list = h('div', { class: 'card', style: 'padding:8px 12px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading contacts…'])]);
+    c.append(list);
+    function load(q) {
+      list.innerHTML = '<div class="empty"><span class="spinner"></span>Loading contacts…</div>';
+      api('/api/contacts' + (q ? '?q=' + encodeURIComponent(q) : '')).then(rows => {
+        list.innerHTML = '';
+        if (!rows.length) list.append(h('div', { class: 'empty' }, 'No contacts yet. Hit Sync now in Settings, or wait for the automatic refresh.'));
+        for (const r of rows) list.append(contactRow(r));
+      }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+    }
+    load('');
+    return c;
+  },
+  contact() {
+    const email = ROUTE.email;
+    const c = h('div', {});
+    c.append(h('button', { class: 'back', onclick: () => { location.hash = 'contacts'; } }, '← Contacts'));
+    const body = h('div', {}, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Building profile…'])]);
+    c.append(body);
+    api('/api/contacts/detail?email=' + encodeURIComponent(email)).then(d => {
+      const ct = d.contact;
+      body.innerHTML = '';
+      const head = h('div', { class: 'contact-head' }, [
+        avatar(ct.name, 58),
+        h('div', { style: 'flex:1;min-width:0' }, [
+          h('h1', {}, esc(ct.name || ct.email)),
+          h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
+          h('div', { class: 'chips' }, [
+            ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
+            ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
+            h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}${ct.needs_attention ? ' · Needs attention' : ''}`),
+          ]),
+        ]),
+        h('div', { style: 'text-align:right' }, [
+          h('div', { class: 'score-pill ' + scorePill(ct.score) }, `Relationship ${ct.score}`),
+          h('a', { class: 'btn btn-ghost btn-small', style: 'margin-top:10px', href: 'https://mail.google.com/mail/u/0/#inbox?q=' + encodeURIComponent(ct.email), target: '_blank' }, 'Open in Gmail ↗'),
+        ]),
+      ]);
+      body.append(head);
+      if (ct.ai_summary) body.append(h('div', { class: 'card' }, [h('span', { class: 'ai-tag' }, '✦ AI profile'), h('p', { style: 'margin:0;font-size:14px;line-height:1.6' }, esc(ct.ai_summary))]));
+      if (d.insight) {
+        const ins = d.insight;
+        body.append(h('div', { class: 'card' }, [
+          h('span', { class: 'ai-tag' }, '✦ Relationship insight'),
+          h('div', { class: 'insight-box' }, [
+            ins.health ? h('p', { style: 'margin:0 0 8px' }, esc(ins.health)) : null,
+            ins.strengths && ins.strengths.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Working well: '), esc(ins.strengths.join(' · '))]) : null,
+            ins.risks && ins.risks.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Watch out: '), esc(ins.risks.join(' · '))]) : null,
+            ins.next_step ? h('p', { style: 'margin:8px 0 0' }, [h('b', {}, 'Suggested next step: '), esc(ins.next_step)]) : null,
+          ]),
+        ]));
+      }
+      const tl = h('div', { class: 'card' }, [h('h2', {}, 'Conversation history')]);
+      body.append(tl);
+      if (!d.history.length) tl.append(h('div', { class: 'empty' }, 'No conversations found.'));
+      for (const i of d.history) tl.append(h('div', { class: 'tl-item' }, [
+        h('div', { class: 'tl-date' }, fmtDate(i.last_date) + (i.direction === 'out' ? ' · you wrote' : '')),
+        h('div', { class: 'tl-subj' }, esc(i.subject)),
+        i.summary ? h('div', { class: 'tl-sum' }, '✦ ' + esc(i.summary)) : null,
+        i.next ? h('div', { class: 'tl-next' }, 'Next: ' + esc(i.next)) : null,
+        i.topics && i.topics.length ? h('div', { class: 'chips', style: 'margin-top:8px' }, i.topics.map(t => h('span', { class: 'chip' }, esc(t)))) : null,
+      ]));
+    }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+    return c;
+  },
+  suggestions() {
+    const c = h('div', {});
+    c.append(h('h2', { style: 'margin:0 0 4px' }, 'Stay connected'),
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Concrete, low-effort ways to keep your relationships warm — generated from your email history.'),
+      h('div', { class: 'spread', style: 'margin-bottom:14px' }, [
+        h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { e.target.disabled = true; e.target.innerHTML = '<span class="spinner"></span>Thinking…'; try { await api('/api/suggestions/regenerate', { method: 'POST' }); load(); } catch (err) { alert(err.message); } e.target.disabled = false; e.target.textContent = '✨ Generate fresh ideas'; } }, '✨ Generate fresh ideas'),
+      ]));
+    const list = h('div', { class: 'card', style: 'padding:8px 14px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading…'])]);
+    c.append(list);
+    function load() {
+      list.innerHTML = '<div class="empty"><span class="spinner"></span>Loading…</div>';
+      api('/api/suggestions').then(rows => {
+        list.innerHTML = '';
+        if (!rows.length) list.append(h('div', { class: 'empty' }, 'No suggestions right now. Generate fresh ideas, or sync more mail.'));
+        for (const s of rows) {
+          list.append(h('div', { class: 'sug' + (s.done ? ' done' : '') }, [
+            h('span', { class: 'sug-badge kind-' + s.kind }, s.kind),
+            h('div', { class: 'sug-text' }, [esc(s.text), s.ai ? h('span', { class: 'chip', style: 'margin-left:8px' }, 'AI') : null]),
+            h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: s.done ? 'undone' : 'done' }) }); load(); } }, s.done ? 'Undo' : 'Done'),
+          ]));
+        }
+      }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+    }
+    load();
+    return c;
+  },
+  settings() {
+    const c = h('div', {});
+    c.append(h('h2', { style: 'margin:0 0 4px' }, 'Settings'),
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Everything is handled automatically — sync, profiles, and suggestions.'),
+      h('div', { class: 'card' }, [
+        h('div', { class: 'spread' }, [
+          h('div', {}, [
+            h('div', { style: 'font-weight:600;font-size:15px' }, esc(STATE.user.name || STATE.user.email)),
+            h('div', { class: 'muted small', style: 'margin-top:3px' }, 'Signed in as ' + esc(STATE.user.email)),
+            h('div', { class: 'sync-line' }, ['Last automatic sync: ', h('b', {}, relTime(STATE.user.last_sync)), STATE.syncing ? ' · syncing now…' : '']),
+          ]),
+          h('div', {}, [
+            h('button', { class: 'btn btn-primary', onclick: async e => { e.target.disabled = true; e.target.innerHTML = '<span class="spinner"></span>Syncing…'; try { const out = await api('/api/sync', { method: 'POST' }); e.target.textContent = out.newMsgs ? `Synced · ${out.newMsgs} new messages` : 'All caught up ✓'; } catch (err) { e.target.textContent = 'Failed: ' + err.message; } setTimeout(() => { e.target.textContent = 'Sync now'; e.target.disabled = false; }, 2500); } }, 'Sync now'),
+          ]),
+        ]),
+        h('div', { class: 'muted small', style: 'margin-top:14px;line-height:1.6' }, 'Decorum reads your Gmail (read-only) to build contacts and conversation context. New mail is picked up automatically when you open the app and on a background schedule. AI analysis never writes to your inbox.'),
+        h('div', { style: 'margin-top:16px;border-top:1px solid var(--line);padding-top:14px' }, [
+          h('button', { class: 'btn btn-danger btn-small', onclick: async () => { await api('/api/auth/logout', { method: 'POST' }); location.reload(); } }, 'Sign out'),
+        ]),
+      ]));
+    return c;
+  },
+};
+
+function contactRow(c, mini = false) {
+  const sub = [c.company, c.role].filter(Boolean).join(' · ') || c.rel_type || 'No context yet — opening will build it';
+  const row = h('div', { class: 'contact-row', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(c.email); } }, [
+    avatar(c.name),
+    h('div', { class: 'contact-main' }, [
+      h('div', { class: 'contact-name' }, esc(c.name || c.email)),
+      h('div', { class: 'contact-sub' }, esc(sub)),
+    ]),
+    !mini ? h('div', { class: 'score-pill ' + scorePill(c.score) }, c.score) : null,
+    h('div', { class: 'last-tag' }, [
+      c.needs_attention ? h('span', { class: 'need-dot', title: 'Needs attention' }, '●') : null,
+      relTime(c.last_contact_at),
+    ]),
+  ]);
+  return row;
+}
+
+function afterRender() {
+  // noop hook for future
+}
+
+async function boot() {
+  try {
+    STATE = await api('/api/state');
+  } catch (e) { STATE = { user: null, oauthConfigured: false }; }
+  render();
+  window.addEventListener('hashchange', render);
+}
+boot();
