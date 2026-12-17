@@ -541,7 +541,6 @@ const views = {
     const c = h('div', {});
     c.append(h('div', { class: 'spread', style: 'margin:0 0 4px' }, [
       h('h2', { style: 'margin:0' }, 'Email'),
-      h('a', { class: 'btn btn-ghost btn-small', href: 'mailto:?subject=&body=', target: '_blank' }, '✏️ New email'),
     ]),
     h('div', { class: 'muted small', style: 'margin-bottom:14px' }, 'Threads with people you also wrote to — newsletters and no-reply senders are hidden.'));
     const wrap = h('div', { class: 'email-wrap' });
