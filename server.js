@@ -19,6 +19,7 @@ try {
   const marker = path.join(DATA, 'persist-marker.txt');
   const prior = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').trim() : '';
   console.log('persist marker:', prior ? 'FOUND from ' + prior : 'ABSENT (fresh volume)');
+  console.log('DATA_DIR env =', JSON.stringify(process.env.DATA_DIR || null));
   fs.writeFileSync(marker, new Date().toISOString());
   console.log('data dir contents:', fs.readdirSync(DATA).join(', '));
 } catch (e) { console.warn('persist check failed', e.message); }
