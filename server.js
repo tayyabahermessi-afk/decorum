@@ -15,6 +15,13 @@ function resolveDataDir() {
 }
 const DATA = resolveDataDir();
 console.log('Decorum data dir:', DATA, process.env.DATA_DIR ? '(runtime persistent)' : '(temporary)');
+try {
+  const marker = path.join(DATA, 'persist-marker.txt');
+  const prior = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').trim() : '';
+  console.log('persist marker:', prior ? 'FOUND from ' + prior : 'ABSENT (fresh volume)');
+  fs.writeFileSync(marker, new Date().toISOString());
+  console.log('data dir contents:', fs.readdirSync(DATA).join(', '));
+} catch (e) { console.warn('persist check failed', e.message); }
 const db = new DatabaseSync(path.join(DATA, 'app.db'));
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (google_sub TEXT PRIMARY KEY, email TEXT, name TEXT, picture TEXT, refresh_enc TEXT, created INTEGER, last_sync INTEGER, sync_error TEXT);
