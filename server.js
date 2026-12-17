@@ -256,6 +256,10 @@ function realInteractions(sub, wrote) {
 // signature becomes its own contact. Applied during sync for new messages and
 // idempotently over existing rows; nothing else is deleted.
 const SIGNATURE_CONTACT_FROM = ['anum.tayyaba98@gmail.com', 'anjum.tayyaba98@gmail.com'];
+const GREETING_NAMES = new Set(['hi', 'hello', 'hey', 'heya', 'yo', 'dear', 'thanks', 'thank', 'regards', 'cheers', 'hi there', 'hello there', 'good morning', 'good afternoon', 'good evening', 'team', 'all', 'everyone', 'dear all', 'dear team', 'salam', 'assalam', 'assalam o alaikum', 'asalam']);
+function isGreetingName(name) {
+  return GREETING_NAMES.has(String(name || '').trim().toLowerCase().replace(/[,.!?;:]+$/g, ''));
+}
 const isSignatureSender = email => SIGNATURE_CONTACT_FROM.includes(String(email || '').toLowerCase());
 function extractSignatureContact(body, fallbackName) {
   const raw = String(body || '');
@@ -296,6 +300,7 @@ function extractSignatureContact(body, fallbackName) {
     if (!clean || !/[A-Za-z]{2,}/.test(clean) || /^\d/.test(clean)) continue;
     if (/^(all the best|best regards|kind regards|warm regards|many thanks|with thanks|thanks and best|sent from my)/i.test(clean)) continue;
     if (!name) {
+      if (isGreetingName(clean)) continue;                     // never a person's name
       if (clean.split(/\s+/).length > 4) continue;            // a person's name is short
       if (/[,.!?;:]/.test(clean.replace(/[,.;:]+$/, ''))) continue; // no mid-line punctuation
       name = clean;
@@ -311,6 +316,7 @@ function extractSignatureContact(body, fallbackName) {
     }
     if (!company && role) company = clean;
   }
+  if (isGreetingName(name)) name = '';
   return { name: name || String(fallbackName || '').trim(), email, role, company, fromBody: Boolean(name) };
 }
 function threadCounterpart(sub, threadId, userEmail) {
@@ -415,6 +421,19 @@ async function applySignatureContacts(sub) {
       }
       if (next.join(',') !== parts.join(',')) { db.prepare('UPDATE interactions SET participants=? WHERE user_sub=? AND thread_id=?').run(JSON.stringify(next), sub, i.thread_id); changed++; }
     }
+  }
+  // repair: contacts whose name is only a greeting word get a real name from
+  // their own messages (From display name or signature), or fall back to email
+  const greetRows = db.prepare('SELECT email, name FROM contacts WHERE user_sub=?').all(sub).filter(r => isGreetingName(r.name));
+  for (const gr of greetRows) {
+    const srcRow = db.prepare('SELECT from_name, body FROM messages WHERE user_sub=? AND from_addr=? AND (from_name IS NOT NULL AND from_name!=\'\') ORDER BY internal_date DESC LIMIT 5').all(sub, gr.email);
+    let realName = '';
+    for (const m of srcRow) {
+      if (!isGreetingName(m.from_name)) { realName = m.from_name; break; }
+      const sig = extractSignatureContact(m.body, '');
+      if (sig.name && !isGreetingName(sig.name)) { realName = sig.name; break; }
+    }
+    if (realName) db.prepare('UPDATE contacts SET name=? WHERE user_sub=? AND email=?').run(realName, sub, gr.email);
   }
   // rebuild every signature identity fresh from the rewritten messages
   // (replace the row instead of adding to it, so counts stay exact)
@@ -720,13 +739,18 @@ function processMessage(sub, user, full) {
   for (const a of [...tos, ...ccs]) if (a.email && a.email !== user.email) others.push({ email: a.email, name: a.name });
   for (const o of others) {
     const dirIn = from.email === o.email;
+    let nm = o.name || o.email;
+    if (isGreetingName(o.name) && o.email !== user.email) {
+      const sig = extractSignatureContact(body, '');
+      if (sig.name && !isGreetingName(sig.name)) nm = sig.name;
+    }
     const upd = db.prepare(`INSERT INTO contacts(user_sub,email,name,last_contact_at,first_seen_at,msgs_in,msgs_out,updated)
       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_sub,email) DO UPDATE SET
       name=CASE WHEN length(excluded.name)>length(contacts.name) THEN excluded.name ELSE contacts.name END,
       last_contact_at=MAX(contacts.last_contact_at,excluded.last_contact_at),
       first_seen_at=CASE WHEN contacts.first_seen_at=0 THEN excluded.first_seen_at ELSE MIN(contacts.first_seen_at,excluded.first_seen_at) END,
       msgs_in=contacts.msgs_in+excluded.msgs_in, msgs_out=contacts.msgs_out+excluded.msgs_out, updated=excluded.updated`);
-    upd.run(sub, o.email, o.name || o.email, dateMs, dateMs, dirIn ? 1 : 0, dirIn ? 0 : 1, Date.now());
+    upd.run(sub, o.email, nm || o.email, dateMs, dateMs, dirIn ? 1 : 0, dirIn ? 0 : 1, Date.now());
   }
   const int = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND thread_id=?').get(sub, full.threadId);
   const parts = JSON.stringify([...new Set([from.email, ...tos.map(x => x.email), ...ccs.map(x => x.email)].filter(Boolean))]);
@@ -798,6 +822,7 @@ async function syncUser(sub, trigger, opts = {}) {
     try { await applySignatureContacts(sub); } catch (e) { console.warn('signature contacts failed', sub, e.message); }
     db.prepare('UPDATE users SET last_sync=?, sync_error=NULL WHERE google_sub=?').run(Date.now(), sub);
     db.prepare("DELETE FROM kv WHERE k=?").run('brief_' + sub);
+    await analyzeContacts(sub);
     const st = countStats(user);
     console.log('sync done', sub, JSON.stringify(st));
     return { started: true, newMsgs, newThreads, ...st, trigger };
@@ -813,29 +838,60 @@ setInterval(() => {
   const users = db.prepare('SELECT google_sub FROM users').all();
   for (const u of users) {
     const row = db.prepare('SELECT last_sync FROM users WHERE google_sub=?').get(u.google_sub);
-    if (!row || Date.now() - (row.last_sync || 0) > 6 * 3600e3) startSync(u.google_sub, 'schedule');
+    if (!row || Date.now() - (row.last_sync || 0) > 60 * 60e3) startSync(u.google_sub, 'schedule');
   }
 }, 20 * 60e3);
+
+async function analyzeContacts(sub) {
+  if (!aiReady()) return;
+  const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
+  if (!user) return;
+  const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC LIMIT 12').all(sub);
+  let done = 0;
+  for (const c of rows) {
+    try {
+      const hist = db.prepare('SELECT thread_id, subject, ai_summary, ai_topics, ai_next, snippet, last_date, direction FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 12').all(sub, '%' + c.email + '%').filter(i => !isPromoInteraction(i));
+      if (!hist.length) continue;
+      const now = Date.now();
+      if (!c.ai_profile_at || now - c.ai_profile_at > 7 * 86400e3) {
+        const p = await contactProfile(user, c, hist);
+        const keep = (prev, next) => (next && String(next).trim()) ? next : prev;
+        db.prepare('UPDATE contacts SET company=?, role=?, rel_type=?, ai_summary=?, tags=?, ai_profile_at=? WHERE user_sub=? AND email=?').run(keep(c.company, p.company), keep(c.role, p.role), keep(c.rel_type, p.rel_type), keep(c.ai_summary, p.summary), JSON.stringify(Array.isArray(p.tags) && p.tags.length ? p.tags : []), now, sub, c.email);
+        done++;
+      }
+      if (!c.ai_insight_at || now - c.ai_insight_at > 7 * 86400e3) {
+        const ins = await relationshipInsight(user, c);
+        db.prepare('UPDATE contacts SET ai_insight=?, ai_insight_at=? WHERE user_sub=? AND email=?').run(JSON.stringify(ins), now, sub, c.email);
+        done++;
+      }
+    } catch (e) { console.warn('auto analyze failed', c.email, e.message); }
+  }
+  console.log('auto analyze done', sub, 'updates', done);
+}
 
 // ---------------- AI analysis ----------------
 async function summarizePending(sub) {
   if (!aiReady()) return;
-  const rows = db.prepare('SELECT thread_id, subject, body, last_date, participants FROM interactions WHERE user_sub=? AND summarized_at=0 ORDER BY last_date DESC LIMIT 8').all(sub);
-  if (!rows.length) return;
-  const payload = rows.map(r => ({ thread_id: r.thread_id, subject: r.subject, body: (r.body || '').slice(0, 1200), date: new Date(r.last_date).toISOString().slice(0, 10) }));
   const sys = 'You summarize email threads for a personal CRM. Return ONLY JSON: {"items":[{"thread_id":"<exact id>","summary":"one or two sentences: what was discussed and any decision","topics":["<3-6 short topic tags>"],"next_action":"<one concrete follow-up owed by anyone, or null>"}]}. If a thread has no meaningful content use summary:"Brief exchange." and topics:[].';
-  try {
-    const j = await aiJSON(sys, JSON.stringify(payload));
-    const items = Array.isArray(j) ? j : j.items;
-    for (const it of (items || [])) {
-      if (!it || !it.thread_id) continue;
-      const row = rows.find(r => r.thread_id === it.thread_id);
-      if (!row) continue;
-      db.prepare('UPDATE interactions SET ai_summary=?, ai_topics=?, ai_next=?, summarized_at=? WHERE user_sub=? AND thread_id=?')
-        .run(String(it.summary || '').slice(0, 600), JSON.stringify(it.topics || []), it.next_action ? String(it.next_action).slice(0, 400) : null, Date.now(), sub, it.thread_id);
-    }
-    console.log('AI summarized', items.length, 'threads for', sub);
-  } catch (e) { console.warn('AI summarize failed', sub, e.message); }
+  let total = 0;
+  for (let batch = 0; batch < 5; batch++) {
+    const rows = db.prepare('SELECT thread_id, subject, body, last_date, participants FROM interactions WHERE user_sub=? AND summarized_at=0 ORDER BY last_date DESC LIMIT 8').all(sub);
+    if (!rows.length) break;
+    const payload = rows.map(r => ({ thread_id: r.thread_id, subject: r.subject, body: (r.body || '').slice(0, 1200), date: new Date(r.last_date).toISOString().slice(0, 10) }));
+    try {
+      const j = await aiJSON(sys, JSON.stringify(payload));
+      const items = Array.isArray(j) ? j : j.items;
+      for (const it of (items || [])) {
+        if (!it || !it.thread_id) continue;
+        const row = rows.find(r => r.thread_id === it.thread_id);
+        if (!row) continue;
+        db.prepare('UPDATE interactions SET ai_summary=?, ai_topics=?, ai_next=?, summarized_at=? WHERE user_sub=? AND thread_id=?')
+          .run(String(it.summary || '').slice(0, 600), JSON.stringify(it.topics || []), it.next_action ? String(it.next_action).slice(0, 400) : null, Date.now(), sub, it.thread_id);
+      }
+      total += items.length;
+    } catch (e) { console.warn('AI summarize failed', sub, e.message); break; }
+  }
+  if (total) console.log('AI summarized', total, 'threads for', sub);
 }
 async function contactProfile(user, contact, interactions) {
   const sample = interactions.slice(0, 12).map(i => ({ date: new Date(i.last_date).toISOString().slice(0, 10), subject: i.subject, summary: i.ai_summary || i.snippet || '', topics: i.ai_topics ? JSON.parse(i.ai_topics) : [] }));
@@ -895,7 +951,7 @@ const server = http.createServer(async (req, res) => {
 
     if (u.pathname === '/api/state' && req.method === 'GET') {
       const user = sessionUser(req);
-      if (user && Date.now() - (user.last_sync || 0) > 12 * 3600e3) startSync(user.google_sub, 'onopen');
+      if (user && Date.now() - (user.last_sync || 0) > 60 * 60e3) startSync(user.google_sub, 'onopen');
       return send(res, 200, JSON.stringify({ oauthConfigured: oauthConfigured(), aiReady: aiReady(), user, syncing: user ? syncing.has(user.google_sub) : false, now: Date.now() }));
     }
     if (u.pathname === '/api/auth/url' && req.method === 'GET') {
