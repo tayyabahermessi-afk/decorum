@@ -35,6 +35,7 @@ async function api(path, opts = {}) {
 
 let STATE = { user: null, oauthConfigured: false, aiReady: false, syncing: false };
 let ROUTE = { name: 'home' };
+let lastContact = null;
 let googleUrl = null;
 async function prepareGoogleLink() {
   if (!STATE.oauthConfigured) return;
@@ -56,6 +57,7 @@ function parseRoute() {
   if (!parts.length) return { name: 'home' };
   if (parts[0] === 'contacts' && parts[1]) return { name: 'contact', email: decodeURIComponent(parts[1]) };
   if (parts[0] === 'thread' && parts[1]) return { name: 'thread', thread: decodeURIComponent(parts[1]) };
+  if (parts[0] === 'conversations') return { name: 'contacts' };
   return { name: parts[0] };
 }
 
@@ -63,9 +65,9 @@ function render() {
   const app = $('#app');
   ROUTE = parseRoute();
   if (!STATE.user) { app.innerHTML = ''; app.append(hero()); prepareGoogleLink(); return; }
-  const nav = ['home', 'conversations', 'contacts', 'suggestions', 'settings'];
-  const labels = { home: ['Dashboard', '🏠'], conversations: ['Conversations', '💬'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
-  const active = ROUTE.name === 'contact' || ROUTE.name === 'thread' ? 'conversations' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
+  const nav = ['home', 'contacts', 'suggestions', 'settings'];
+  const labels = { home: ['Dashboard', '🏠'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
+  const active = ROUTE.name === 'contact' || ROUTE.name === 'thread' ? 'contacts' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
   const shell = h('div', { class: 'shell' }, [
     h('aside', { class: 'sidebar' }, [
       h('div', { class: 'brand' }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
@@ -187,8 +189,6 @@ const views = {
     const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('div', { class: 'empty' }, 'Loading…')]);
     const keyCard = h('div', { class: 'card' }, [h('h2', {}, 'Key relationships'), h('div', { class: 'empty' }, 'Loading…')]);
     cols.append(nextCard, keyCard);
-    const recCard = h('div', { class: 'card' }, [h('h2', {}, 'Recent conversations'), h('div', { class: 'empty' }, 'Loading…')]);
-    c.append(recCard);
     const reload = () => Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
       .then(([d, contacts]) => apply(d, contacts))
       .catch(e => { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); });
@@ -265,9 +265,9 @@ const views = {
       stats.innerHTML = '';
       const items = [
         ['Contacts', d.stats.contacts, () => { location.hash = 'contacts'; }],
-        ['Conversations', d.stats.interactions, () => { location.hash = 'conversations'; }],
+        ['Conversations', d.stats.interactions, () => { location.hash = 'contacts'; }],
         ['What to do next', d.stats.stale, () => { const el = $('#whatsnext'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }],
-        ['This week', d.stats.thisWeek, () => { location.hash = 'conversations'; }],
+        ['This week', d.stats.thisWeek, () => { location.hash = 'contacts'; }],
       ];
       for (const [l, n, go] of items) stats.append(h('div', { class: 'stat clickable', onclick: go }, [h('div', { class: 'num' }, n), h('div', { class: 'lbl' }, l)]));
       nextCard.querySelector('.count-pill').textContent = d.stats.stale;
@@ -286,18 +286,6 @@ const views = {
           ])),
         ]));
       }
-      recCard.innerHTML = '<h2>Recent conversations</h2>';
-      if (!d.recent.length) recCard.append(h('div', { class: 'empty' }, 'No conversations yet \u2014 sync will bring them in.'));
-      for (const i of d.recent) {
-        const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
-        recCard.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
-          h('div', { class: 'conv-main' }, [
-            h('div', { class: 'conv-subj' }, esc(i.subject)),
-            i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
-          ]),
-          h('div', { class: 'conv-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
-        ]));
-      }
     };
     const refreshBrief = async () => {
       brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…'));
@@ -307,28 +295,6 @@ const views = {
       } catch (e) { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); }
     };
     reload();
-    return c;
-  },
-  conversations() {
-    const c = h('div', {});
-    c.append(h('h2', { style: 'margin:0 0 4px' }, 'Conversations'),
-      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Every thread with people you also wrote to — newsletters and no-reply senders are hidden.'));
-    const list = h('div', { class: 'card', style: 'padding:8px 14px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading…'])]);
-    c.append(list);
-    api('/api/conversations').then(rows => {
-      list.innerHTML = '';
-      if (!rows.length) list.append(h('div', { class: 'empty' }, 'No conversations yet — sync will bring them in.'));
-      for (const i of rows) {
-        const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
-        list.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
-          h('div', { class: 'conv-main' }, [
-            h('div', { class: 'conv-subj' }, esc(i.subject)),
-            i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
-          ]),
-          h('div', { class: 'conv-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
-        ]));
-      }
-    }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
     return c;
   },
   contacts() {
@@ -377,6 +343,7 @@ const views = {
       body.innerHTML = '<div class="empty"><span class="spinner"></span>Building profile…</div>';
       api('/api/contacts/detail?email=' + encodeURIComponent(email)).then(d => {
         const ct = d.contact;
+        lastContact = email;
         body.innerHTML = '';
         const head = h('div', { class: 'contact-head' }, [
           avatar(ct.name, 58),
@@ -552,7 +519,7 @@ const views = {
   thread() {
     const tid = ROUTE.thread;
     const c = h('div', {});
-    c.append(h('button', { class: 'back', onclick: () => { location.hash = 'conversations'; } }, '← Conversations'));
+    c.append(h('button', { class: 'back', onclick: () => { location.hash = lastContact ? 'contacts/' + encodeURIComponent(lastContact) : 'contacts'; } }, lastContact ? '← Back to contact' : '← Back to contacts'));
     const body = h('div', {}, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading thread…'])]);
     c.append(body);
     api('/api/thread?thread_id=' + encodeURIComponent(tid)).then(d => {
