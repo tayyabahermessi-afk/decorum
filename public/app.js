@@ -192,8 +192,6 @@ const views = {
     c.append(live);
     const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…')]);
     c.append(brief);
-    const stats = h('div', { class: 'stat-grid' });
-    c.append(stats);
     const cols = h('div', { class: 'home-cols' });
     c.append(cols);
     const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('div', { class: 'empty' }, 'Loading…')]);
@@ -272,14 +270,6 @@ const views = {
       live.textContent = d.stats.stale > 0
         ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
         : 'Your key relationships are in good shape';
-      stats.innerHTML = '';
-      const items = [
-        ['Contacts', d.stats.contacts, () => { location.hash = 'people'; }],
-        ['Email', d.stats.interactions, () => { location.hash = 'email'; }],
-        ['What to do next', d.stats.stale, () => { const el = $('#whatsnext'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }],
-        ['This week', d.stats.thisWeek, () => { location.hash = 'people'; }],
-      ];
-      for (const [l, n, go] of items) stats.append(h('div', { class: 'stat clickable', onclick: go }, [h('div', { class: 'num' }, n), h('div', { class: 'lbl' }, l)]));
       nextCard.querySelector('.count-pill').textContent = d.stats.stale;
       nextCard.querySelectorAll('.step').forEach(o => o.remove());
       if (!d.steps.length) nextCard.append(h('div', { class: 'empty' }, 'Nothing needs you right now.'));
