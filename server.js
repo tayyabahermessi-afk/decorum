@@ -248,7 +248,25 @@ function relDays(ms) { return Math.max(0, Math.floor((Date.now() - ms) / 86400e3
 const NO_REPLY_RE = /no-?reply|donotreply|noreply|newsletter|marketing|promos?@|promotions?@|billing@|orders?@|receipts?@|invoices?@|support@|info@|help@|service@|account@|updates?@|notifications?@|alerts?@|team@|automated|mailer|mailblast|emailblast|events?@|news@|offers?@|security@|dispatch@|mailing@|digest@|unsubscribe/i;
 const PROMO_SUBJECT_RE = /unsubscribe|newsletter|promotion|promotional|promo code|limited time|act now|don't miss|hurry|weekly digest|daily digest|receipt|invoice|statement|order confirmation|order #|shipping confirmation|billing statement|payment confirmation|you're almost|you're in|free gift|free trial|free sample|special offer|exclusive offer|flash sale|big sale|save \d+|\d+% off|last chance|final call|new arrivals/i;
 const PROMO_TOPIC_RE = /\b(newsletter|promotion|promo|discount|coupon|voucher|receipt|invoice|unsubscribe|subscription|billing|payment|sponsor|marketing|advertis\w*)\b/i;
-function isNoReplyEmail(email, name) { return NO_REPLY_RE.test((String(email || '') + ' ' + String(name || '')).toLowerCase()); }
+// Bulk / product / automated senders. These are companies mailing a list, not
+// people in your network, so they never become contacts.
+const BULK_LOCAL_RE = /^(learn|hello|hi|hey|news|digest|product|community|education|academy|tips|insights|welcome|onboarding|reply|replies|notify|notification|notifications|reminder|reminders|do-?not-?reply|postmaster|bounce|mail|email|contact|sales|careers|jobs|press|feedback|survey|research|webinar|events?|invite|invites|member|members|subscriptions?|renewal|expiry|expire)$/i;
+const BULK_DOMAIN_RE = /(^|\.)(send|mail|email|mailer|smtp|mg|sg|sendgrid|mailgun|mandrill|sparkpost|postmark|amazonses|notifications?|notify|reply|bounces?|news|updates?|marketing|campaigns?|links?|track|em)\./i;
+const BULK_BRAND_RE = /(^|[.@])(zapier|calendly|mailchimp|hubspot|intercom|substack|medium|linkedin|slack|notion|figma|canva|atlassian|asana|trello|monday|airtable|stripe|quickbooks|xero|zoom|docusign|dropbox|box|loom|miro|typeform|surveymonkey|eventbrite|meetup|producthunt|github|gitlab|google|microsoft|apple|amazon|meta|facebook|instagram|twitter|\bx\b|tiktok|youtube|spotify|netflix|uber|lyft|doordash|grubhub|booking|airbnb|expedia|indeed|glassdoor|coursera|udemy|duolingo|grammarly|openai|anthropic)\./i;
+function isBulkSender(email, name) {
+  const e = String(email || '').toLowerCase().trim();
+  if (!e || !e.includes('@')) return false;
+  const [local, domain = ''] = e.split('@');
+  if (BULK_LOCAL_RE.test(local)) return true;
+  if (BULK_DOMAIN_RE.test(domain)) return true;
+  if (BULK_BRAND_RE.test(domain)) return true;
+  if (/^(team|the )?\w+ (team|support|community|news|updates?)$/i.test(String(name || '').trim())) return true;
+  return false;
+}
+function isNoReplyEmail(email, name) {
+  if (isBulkSender(email, name)) return true;
+  return NO_REPLY_RE.test((String(email || '') + ' ' + String(name || '')).toLowerCase());
+}
 function isPromoInteraction(i) {
   if (PROMO_SUBJECT_RE.test(String(i.subject || ''))) return true;
   const parts = JSON.parse(i.participants || '[]');
@@ -268,13 +286,15 @@ function realPeopleSet(sub) {
   for (const i of rows) {
     if (isPromoInteraction(i)) continue;
     let parts; try { parts = JSON.parse(i.participants || '[]'); } catch (e) { continue; }
-    for (const e of parts) if (e && !isNoReplyEmail(e, '')) set.add(String(e).toLowerCase());
+    for (const e of parts) if (e && !isNoReplyEmail(e, '') && !isBulkSender(e, '')) set.add(String(e).toLowerCase());
   }
   _realPeopleCache.set(sub, { at: Date.now(), set });
   return set;
 }
 function realContact(c, wrote, people) {
   if (isNoReplyEmail(c.email, c.name)) return false;
+  // Signed off with their own name: that is a person writing to you.
+  if (c.sig_name && !isGreetingName(c.sig_name)) return true;
   if (wrote && wrote.has(c.email)) return true;          // you have written to them
   const set = people || realPeopleSet(c.user_sub);
   return set.has(String(c.email || '').toLowerCase());   // or you share a real thread
@@ -1023,7 +1043,11 @@ async function analyzeContacts(sub) {
   if (!aiReady()) return;
   const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
   if (!user) return;
-  const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC LIMIT 12').all(sub);
+  const wrote = userWroteSet(sub);
+  const people = realPeopleSet(sub);
+  const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC').all(sub)
+    .filter(c => realContact(c, wrote, people))
+    .slice(0, 12);
   let done = 0;
   for (const c of rows) {
     try {

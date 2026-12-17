@@ -34,7 +34,7 @@ async function api(path, opts = {}) {
 }
 
 let STATE = { user: null, oauthConfigured: false, aiReady: false, syncing: false };
-let ROUTE = { name: 'home' };
+let ROUTE = { name: 'people' };
 let lastContact = null;
 let googleUrl = null;
 async function prepareGoogleLink() {
@@ -54,12 +54,12 @@ async function startGoogleSignIn(e) {
 function parseRoute() {
   const hsh = location.hash.replace(/^#\/?/, '');
   const parts = hsh.split('/').filter(Boolean);
-  if (!parts.length) return { name: 'home' };
+  if (!parts.length) return { name: 'people' };
   if (parts[0] === 'contacts' && parts[1]) return { name: 'contact', email: decodeURIComponent(parts[1]) };
   if (parts[0] === 'thread' && parts[1]) return { name: 'email', thread: decodeURIComponent(parts[1]) };
   if (parts[0] === 'email') return { name: 'email' };
   if (parts[0] === 'people' || parts[0] === 'contacts' || parts[0] === 'conversations') return { name: 'people' };
-  if (parts[0] === 'suggestions') return { name: 'home' };
+  if (parts[0] === 'home' || parts[0] === 'suggestions') return { name: 'people' };
   return { name: parts[0] };
 }
 
@@ -67,13 +67,13 @@ function render() {
   const app = $('#app');
   ROUTE = parseRoute();
   if (!STATE.user) { app.innerHTML = ''; app.append(hero()); prepareGoogleLink(); return; }
-  const nav = ['home', 'people', 'email', 'settings'];
-  const labels = { home: ['Home', '🏠'], people: ['People', '👥'], email: ['Email', '✉️'], settings: ['Settings', '⚙️'] };
-  const active = ROUTE.name === 'contact' ? 'people' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
+  const nav = ['people', 'email', 'settings'];
+  const labels = { people: ['People', '👥'], email: ['Email', '✉️'], settings: ['Settings', '⚙️'] };
+  const active = ROUTE.name === 'contact' ? 'people' : nav.includes(ROUTE.name) ? ROUTE.name : 'people';
   const shell = h('div', { class: 'shell' }, [
     h('aside', { class: 'sidebar' }, [
-      h('div', { class: 'brand', onclick: () => { location.hash = ''; } }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
-      ...nav.map(n => h('button', { class: 'nav-btn' + (active === n ? ' active' : ''), onclick: () => { location.hash = n === 'home' ? '' : n; } }, [h('span', { class: 'ic' }, labels[n][1]), labels[n][0]])),
+      h('div', { class: 'brand', onclick: () => { location.hash = 'people'; } }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
+      ...nav.map(n => h('button', { class: 'nav-btn' + (active === n ? ' active' : ''), onclick: () => { location.hash = n; } }, [h('span', { class: 'ic' }, labels[n][1]), labels[n][0]])),
       h('div', { class: 'sidebar-foot' }, [
         h('div', { class: 'who' }, esc(STATE.user.name || STATE.user.email)),
         h('div', { class: 'sync-line' }, 'Email is up to date. Last synced ' + relTime(STATE.user.last_sync) + (STATE.syncing ? ' · syncing…' : '')),
@@ -83,7 +83,7 @@ function render() {
       h('div', { class: 'search-row' }, [
         h('input', { class: 'search global-search', placeholder: 'Search people, companies or what you talked about', oninput: e => { STATE.search = e.target.value.trim(); if (ROUTE.name === 'people' && window.__peopleLoad) window.__peopleLoad(); else location.hash = 'people'; } }),
       ]),
-      h('div', { class: 'view' }, views[ROUTE.name] ? views[ROUTE.name]() : views.home()),
+      h('div', { class: 'view' }, views[ROUTE.name] ? views[ROUTE.name]() : views.people()),
     ]),
   ]);
   app.innerHTML = '';
@@ -189,141 +189,10 @@ function briefPasses(briefText, list, contacts, ownName) {
 }
 
 const views = {
-  home() {
-    const c = h('div', {});
-    c.append(h('h2', { style: 'margin:0 0 2px' }, `Hi ${(STATE.user.name || '').split(' ')[0] || 'there'}`));
-    c.append(h('div', { class: 'home-date' }, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })));
-    const live = h('div', { class: 'live-line' }, 'Loading…');
-    c.append(live);
-    const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analyzing your network…')]);
-    c.append(brief);
-    const cols = h('div', { class: 'home-cols' });
-    c.append(cols);
-    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('div', { class: 'card-head-spread' }, [h('h2', { style: 'margin:0' }, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('a', { class: 'small', href: '#people' }, 'See all →')]), h('div', { class: 'empty' }, 'Loading…')]);
-    const keyCard = h('div', { class: 'card' }, [h('div', { class: 'card-head-spread' }, [h('h2', { style: 'margin:0' }, 'Key relationships'), h('a', { class: 'small', href: '#people' }, 'See everyone →')]), h('div', { class: 'empty' }, 'Loading…')]);
-    cols.append(nextCard, keyCard);
-    const reload = () => Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
-      .then(([d, contacts]) => apply(d, contacts))
-      .catch(e => {
-        brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message)));
-        live.textContent = 'Could not load the dashboard.';
-        nextCard.querySelectorAll('.step').forEach(o => o.remove());
-        const nxt = nextCard.querySelector('.empty') || nextCard.appendChild(h('div', { class: 'empty' }, ''));
-        nxt.replaceChildren('Could not load. ', h('button', { class: 'btn btn-ghost btn-small', onclick: reload }, 'Retry'));
-        keyCard.querySelectorAll('.key-group, .empty').forEach(o => o.remove());
-        keyCard.append(h('div', { class: 'empty' }, ['Could not load. ', h('button', { class: 'btn btn-ghost btn-small', onclick: reload }, 'Retry')]));
-      });
-    const draftForAnswer = (draft, ans) => {
-      const body = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
-      if (ans === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + body;
-      if (ans === 'No') return "No \u2014 I'd rather not for now.\n\n" + body;
-      return "Let's talk this through before we decide.\n\n" + body;
-    };
-    const stepRow = s => {
-      const row = h('div', { class: 'step' + (s.key ? ' key' : '') });
-      const toggle = () => {
-        const wasOpen = row.classList.contains('open');
-        nextCard.querySelectorAll('.step.open').forEach(o => o.classList.remove('open'));
-        if (!wasOpen) { row.classList.add('open'); renderBody(); }
-        head.setAttribute('aria-expanded', row.classList.contains('open') ? 'true' : 'false');
-      };
-      const head = h('div', { class: 'step-head', tabindex: '0', role: 'button', 'aria-expanded': 'false', onclick: toggle, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } } }, [
-        h('div', { class: 'step-main' }, [
-          h('div', { class: 'step-title' }, [esc(s.title), s.key ? h('span', { class: 'star' }, ' ★') : null]),
-          h('div', { class: 'step-sub' }, [esc(s.name), s.company ? ' · ' + esc(s.company) : '', s.category ? ' · ' + esc(s.category) : ''].join('')),
-        ]),
-        h('span', { class: 'chev' }, '▾'),
-      ]);
-      const body = h('div', { class: 'step-body' });
-      row.append(head, body);
-      function renderBody() {
-        body.innerHTML = '';
-        body.append(h('div', { class: 'step-why' }, [
-          esc(s.why + ' '),
-          h('a', { href: '#contacts/' + encodeURIComponent(s.email || ''), onclick: e => { e.stopPropagation(); } }, 'See full analysis →'),
-        ]));
-        let ans = 'Talk first';
-        let ta;
-        if (s.decision) {
-          const seg = h('div', { class: 'decision' }, [
-            h('div', { class: 'decision-lbl' }, 'Your answer'),
-            h('div', { class: 'decision-opts' }, ['Talk first', 'Yes', 'No'].map(o => h('button', { class: 'opt' + (o === 'Talk first' ? ' active' : ''), onclick: () => { ans = o; seg.querySelectorAll('.opt').forEach(b => b.classList.toggle('active', b.textContent === o)); ta.value = draftForAnswer(s.draft, ans); } }, o))),
-            h('div', { class: 'decision-note' }, 'This is only a draft — you choose what to send.'),
-          ]);
-          body.append(seg);
-        }
-        ta = h('textarea', { class: 'draft', rows: 5 });
-        ta.value = draftForAnswer(s.draft, ans);
-        body.append(ta);
-        const note = h('div', { class: 'draft-note' });
-        body.append(h('div', { class: 'step-actions' }, [
-          h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
-            const btn = e.target;
-            btn.disabled = true; btn.textContent = 'Sending…';
-            const subj = String(s.title || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
-            try {
-              await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: s.email || '', subject: 'Re: ' + subj, body: ta.value, threadId: s.thread_id || null }) });
-              note.innerHTML = '';
-              note.append(h('div', { class: 'draft-kept sent' }, '✓ Sent \u2014 it is now in your Gmail Sent folder.'));
-              if (s.id) { try { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'done' }) }); } catch (e2) {} }
-              setTimeout(reload, 900);
-            } catch (err) {
-              btn.disabled = false; btn.textContent = 'Send';
-              note.innerHTML = '';
-              if (err.message === 'need_scope') note.append(h('div', { class: 'draft-kept warn' }, [h('div', {}, 'Decorum needs permission to send email. Grant it once with Google — it adds only send access.'), h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [h('a', { class: 'btn btn-ghost btn-small', href: '/api/auth/google' }, 'Allow send access')])]));
-              else note.append(h('div', { class: 'draft-kept warn' }, 'Could not send: ' + esc(err.message)));
-            }
-          } }, 'Send'),
-          h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
-          h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
-          h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
-        ]));
-        body.append(note);
-      }
-      return row;
-    };
-    const apply = (d, contacts) => {
-      const readable = parseBrief(d.brief);
-      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'));
-      if (!d.aiReady) brief.append(h('div', {}, 'AI analysis is not configured yet.'));
-      else if (readable && briefPasses(readable, d.stale, contacts, STATE.user && STATE.user.name)) brief.append(h('div', {}, readable));
-      else brief.append(h('div', { class: 'brief-fallback' }, [h('span', {}, 'Your brief isn\'t ready yet'), h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again'), d.briefError ? h('span', { class: 'muted', style: 'font-size:12px' }, esc(d.briefError)) : null, (!d.briefError && d.brief) ? h('span', { class: 'muted', style: 'font-size:12px;display:block;margin-top:6px' }, 'The brief is ready but mentions someone outside your attention list, so it stays hidden for now.') : null]));
-      if (d.stats.contacts === 0) live.textContent = d.syncing ? 'Syncing your inbox — your network will appear in a moment…' : (STATE && STATE.user ? 'No contacts yet — Decorum is watching your Gmail and will fill this in as mail arrives.' : 'No contacts yet — sign in with Google to sync your network.');
-      else live.textContent = d.stats.stale > 0
-        ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
-        : 'Your key relationships are in good shape';
-      nextCard.querySelector('.count-pill').textContent = d.stats.stale;
-      nextCard.querySelectorAll('.step, .empty').forEach(o => o.remove());
-      if (!d.steps.length) nextCard.append(h('div', { class: 'empty' }, 'Nothing needs you right now.'));
-      else for (const s of d.steps) nextCard.append(stepRow(s));
-      keyCard.innerHTML = '<div class="card-head-spread"><h2 style="margin:0">Key relationships</h2><a class="small" href="#people">See everyone →</a></div>';
-      if (!d.keyRelationships.length) keyCard.append(h('div', { class: 'empty' }, 'No key relationships yet \u2014 open a contact and mark \u2605 Key.'));
-      if (d.syncing && !apply._pollTimer) apply._pollTimer = setTimeout(() => { apply._pollTimer = null; reload(); }, 20000);
-      for (const g of d.keyRelationships) {
-        keyCard.append(h('div', { class: 'key-group' }, [
-          h('div', { class: 'key-cat' }, esc(g.category)),
-          ...g.people.map(p => h('div', { class: 'key-person', tabindex: '0', role: 'button', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(p.email); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); location.hash = 'contacts/' + encodeURIComponent(p.email); } } }, [
-            avatar(p.name),
-            h('div', { class: 'key-main' }, [h('div', { class: 'key-name' }, esc(p.name)), h('div', { class: 'key-sub' }, esc([p.role, p.company].filter(Boolean).join(' · ')) || '\u2014')]),
-            h('span', { class: 'key-status ' + (p.status === 'Needs you' ? 'need' : p.status === 'Steady' ? 'warm' : 'cold') }, esc(p.status)),
-          ])),
-        ]));
-      }
-    };
-    const refreshBrief = async () => {
-      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analyzing your network…'));
-      try {
-        const [d, contacts] = await Promise.all([api('/api/dashboard?brief=refresh'), api('/api/contacts').catch(() => [])]);
-        apply(d, contacts);
-      } catch (e) { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); }
-    };
-    reload();
-    return c;
-  },
   people() {
     const c = h('div', {});
     c.append(h('h2', { style: 'margin:0 0 4px' }, 'People'),
-      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Categories and importance come from your email. Open a person to change them.'));
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Categories come from the title and company people sign off with in their emails. Open a person to change them.'));
     const cats = ['All', 'Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
     let activeCat = 'All';
     const keyOnly = { v: false };
