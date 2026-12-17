@@ -243,10 +243,30 @@ function isPromoInteraction(i) {
   return false;
 }
 function userWroteSet(sub) { return new Set(db.prepare('SELECT email FROM contacts WHERE user_sub=? AND msgs_out>0').all(sub).map(r => r.email)); }
-function realContact(c, wrote) { return wrote.has(c.email) && !isNoReplyEmail(c.email, c.name); }
+// People this user shares at least one genuine (non-promotional) thread with.
+const _realPeopleCache = new Map();
+function realPeopleSet(sub) {
+  const cached = _realPeopleCache.get(sub);
+  if (cached && Date.now() - cached.at < 15e3) return cached.set;
+  const set = new Set();
+  const rows = db.prepare('SELECT subject, participants, ai_topics, ai_summary FROM interactions WHERE user_sub=?').all(sub);
+  for (const i of rows) {
+    if (isPromoInteraction(i)) continue;
+    let parts; try { parts = JSON.parse(i.participants || '[]'); } catch (e) { continue; }
+    for (const e of parts) if (e && !isNoReplyEmail(e, '')) set.add(String(e).toLowerCase());
+  }
+  _realPeopleCache.set(sub, { at: Date.now(), set });
+  return set;
+}
+function realContact(c, wrote, people) {
+  if (isNoReplyEmail(c.email, c.name)) return false;
+  if (wrote && wrote.has(c.email)) return true;          // you have written to them
+  const set = people || realPeopleSet(c.user_sub);
+  return set.has(String(c.email || '').toLowerCase());   // or you share a real thread
+}
 function realInteractions(sub, wrote) {
   return db.prepare('SELECT thread_id,subject,participants,direction,last_date,msg_count,ai_summary,ai_topics,ai_next,snippet FROM interactions WHERE user_sub=?').all(sub)
-    .filter(i => !isPromoInteraction(i) && JSON.parse(i.participants || '[]').some(e => wrote.has(e)));
+    .filter(i => !isPromoInteraction(i));
 }
 // One shared rule for the card, the list and the contact status: someone needs
 // attention if the user owes them a reply, or promised them something, or the
@@ -833,7 +853,7 @@ async function syncUser(sub, trigger, opts = {}) {
     return { started: true, error: String(e.message || e) };
   } finally { syncing.delete(sub); }
 }
-function startSync(sub, trigger) { if (!syncing.has(sub)) syncUser(sub, trigger).catch(e => console.error('sync async', e.message)); }
+function startSync(sub, trigger) { _realPeopleCache.delete(sub); if (!syncing.has(sub)) syncUser(sub, trigger).catch(e => console.error('sync async', e.message)); }
 async function gmailProfile(sub) {
   const r = await gmailFetch(sub, '/gmail/v1/users/me/profile');
   return r;
@@ -900,7 +920,7 @@ async function watchUser(sub, trigger) {
     return { started: true, error: String(e.message || e) };
   } finally { syncing.delete(sub); }
 }
-function startWatch(sub, trigger) { if (!syncing.has(sub)) watchUser(sub, trigger).catch(e => console.error('watch async', e.message)); }
+function startWatch(sub, trigger) { _realPeopleCache.delete(sub); if (!syncing.has(sub)) watchUser(sub, trigger).catch(e => console.error('watch async', e.message)); }
 // continuous watch: every 90s check Gmail history for changes and ingest them;
 // a full resync only runs if a user has been stale for 24h (rare safety net)
 setInterval(() => {

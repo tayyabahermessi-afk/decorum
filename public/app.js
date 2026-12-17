@@ -288,7 +288,7 @@ const views = {
       if (!d.aiReady) brief.append(h('div', {}, 'AI analysis is not configured yet.'));
       else if (readable && briefPasses(readable, d.stale, contacts, STATE.user && STATE.user.name)) brief.append(h('div', {}, readable));
       else brief.append(h('div', { class: 'brief-fallback' }, [h('span', {}, 'Your brief isn\'t ready yet'), h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again'), d.briefError ? h('span', { class: 'muted', style: 'font-size:12px' }, esc(d.briefError)) : null, (!d.briefError && d.brief) ? h('span', { class: 'muted', style: 'font-size:12px;display:block;margin-top:6px' }, 'The brief is ready but mentions someone outside your attention list, so it stays hidden for now.') : null]));
-      if (d.stats.contacts === 0) live.textContent = d.syncing ? 'Syncing your inbox — your network will appear in a moment…' : 'No contacts yet — sign in with Google to sync your network.';
+      if (d.stats.contacts === 0) live.textContent = d.syncing ? 'Syncing your inbox — your network will appear in a moment…' : (STATE && STATE.user ? 'No contacts yet — Decorum is watching your Gmail and will fill this in as mail arrives.' : 'No contacts yet — sign in with Google to sync your network.');
       else live.textContent = d.stats.stale > 0
         ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
         : 'Your key relationships are in good shape';
