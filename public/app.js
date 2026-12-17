@@ -169,7 +169,12 @@ function namesInText(text) {
 function briefPasses(briefText, list, contacts, ownName) {
   const names = namesInText(briefText);
   if (!names.length) return true;
-  const listed = new Set((list || []).map(c => String(c.name || '').toLowerCase()).filter(Boolean));
+  const listed = new Set();
+  for (const c of (list || [])) {
+    if (c.name) listed.add(String(c.name).toLowerCase());
+    if (c.company) listed.add(String(c.company).toLowerCase());
+    if (c.email) listed.add(String(c.email).toLowerCase());
+  }
   const own = String(ownName || '').toLowerCase();
   for (const n of names) {
     const lw = n.toLowerCase();
@@ -190,16 +195,24 @@ const views = {
     c.append(h('div', { class: 'home-date' }, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })));
     const live = h('div', { class: 'live-line' }, 'Loading…');
     c.append(live);
-    const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…')]);
+    const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analyzing your network…')]);
     c.append(brief);
     const cols = h('div', { class: 'home-cols' });
     c.append(cols);
-    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('div', { class: 'empty' }, 'Loading…')]);
+    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('div', { class: 'card-head-spread' }, [h('h2', { style: 'margin:0' }, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('a', { class: 'small', href: '#people' }, 'See all →')]), h('div', { class: 'empty' }, 'Loading…')]);
     const keyCard = h('div', { class: 'card' }, [h('div', { class: 'card-head-spread' }, [h('h2', { style: 'margin:0' }, 'Key relationships'), h('a', { class: 'small', href: '#people' }, 'See everyone →')]), h('div', { class: 'empty' }, 'Loading…')]);
     cols.append(nextCard, keyCard);
     const reload = () => Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
       .then(([d, contacts]) => apply(d, contacts))
-      .catch(e => { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); });
+      .catch(e => {
+        brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message)));
+        live.textContent = 'Could not load the dashboard.';
+        nextCard.querySelectorAll('.step').forEach(o => o.remove());
+        const nxt = nextCard.querySelector('.empty') || nextCard.appendChild(h('div', { class: 'empty' }, ''));
+        nxt.replaceChildren('Could not load. ', h('button', { class: 'btn btn-ghost btn-small', onclick: reload }, 'Retry'));
+        keyCard.querySelectorAll('.key-group, .empty').forEach(o => o.remove());
+        keyCard.append(h('div', { class: 'empty' }, ['Could not load. ', h('button', { class: 'btn btn-ghost btn-small', onclick: reload }, 'Retry')]));
+      });
     const draftForAnswer = (draft, ans) => {
       const body = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
       if (ans === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + body;
@@ -208,11 +221,13 @@ const views = {
     };
     const stepRow = s => {
       const row = h('div', { class: 'step' + (s.key ? ' key' : '') });
-      const head = h('div', { class: 'step-head', onclick: () => {
+      const toggle = () => {
         const wasOpen = row.classList.contains('open');
         nextCard.querySelectorAll('.step.open').forEach(o => o.classList.remove('open'));
         if (!wasOpen) { row.classList.add('open'); renderBody(); }
-      } }, [
+        head.setAttribute('aria-expanded', row.classList.contains('open') ? 'true' : 'false');
+      };
+      const head = h('div', { class: 'step-head', tabindex: '0', role: 'button', 'aria-expanded': 'false', onclick: toggle, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } } }, [
         h('div', { class: 'step-main' }, [
           h('div', { class: 'step-title' }, [esc(s.title), s.key ? h('span', { class: 'star' }, ' ★') : null]),
           h('div', { class: 'step-sub' }, [esc(s.name), s.company ? ' · ' + esc(s.company) : '', s.category ? ' · ' + esc(s.category) : ''].join('')),
@@ -272,8 +287,9 @@ const views = {
       brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'));
       if (!d.aiReady) brief.append(h('div', {}, 'AI analysis is not configured yet.'));
       else if (readable && briefPasses(readable, d.stale, contacts, STATE.user && STATE.user.name)) brief.append(h('div', {}, readable));
-      else brief.append(h('div', { class: 'brief-fallback' }, [h('span', {}, 'Your brief isn\'t ready yet'), h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again')]));
-      live.textContent = d.stats.stale > 0
+      else brief.append(h('div', { class: 'brief-fallback' }, [h('span', {}, 'Your brief isn\'t ready yet'), h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again'), d.briefError ? h('span', { class: 'muted', style: 'font-size:12px' }, esc(d.briefError)) : null]));
+      if (d.stats.contacts === 0) live.textContent = d.syncing ? 'Syncing your inbox — your network will appear in a moment…' : 'No contacts yet — sign in with Google to sync your network.';
+      else live.textContent = d.stats.stale > 0
         ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
         : 'Your key relationships are in good shape';
       nextCard.querySelector('.count-pill').textContent = d.stats.stale;
@@ -282,19 +298,20 @@ const views = {
       else for (const s of d.steps) nextCard.append(stepRow(s));
       keyCard.innerHTML = '<div class="card-head-spread"><h2 style="margin:0">Key relationships</h2><a class="small" href="#people">See everyone →</a></div>';
       if (!d.keyRelationships.length) keyCard.append(h('div', { class: 'empty' }, 'No key relationships yet \u2014 open a contact and mark \u2605 Key.'));
+      if (d.syncing && !apply._pollTimer) apply._pollTimer = setTimeout(() => { apply._pollTimer = null; reload(); }, 20000);
       for (const g of d.keyRelationships) {
         keyCard.append(h('div', { class: 'key-group' }, [
           h('div', { class: 'key-cat' }, esc(g.category)),
-          ...g.people.map(p => h('div', { class: 'key-person', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(p.email); } }, [
+          ...g.people.map(p => h('div', { class: 'key-person', tabindex: '0', role: 'button', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(p.email); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); location.hash = 'contacts/' + encodeURIComponent(p.email); } } }, [
             avatar(p.name),
             h('div', { class: 'key-main' }, [h('div', { class: 'key-name' }, esc(p.name)), h('div', { class: 'key-sub' }, esc([p.role, p.company].filter(Boolean).join(' · ')) || '\u2014')]),
-            h('span', { class: 'key-status ' + (p.status === 'Needs reply' || p.status === 'Promise open' || p.status === 'Overdue' ? 'need' : p.status === 'Active' ? 'warm' : 'cold') }, esc(p.status)),
+            h('span', { class: 'key-status ' + (p.status === 'Needs you' ? 'need' : p.status === 'Steady' ? 'warm' : 'cold') }, esc(p.status)),
           ])),
         ]));
       }
     };
     const refreshBrief = async () => {
-      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…'));
+      brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analyzing your network…'));
       try {
         const [d, contacts] = await Promise.all([api('/api/dashboard?brief=refresh'), api('/api/contacts').catch(() => [])]);
         apply(d, contacts);
