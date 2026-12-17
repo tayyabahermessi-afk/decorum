@@ -71,16 +71,20 @@ function render() {
   const labels = { home: ['Home', '🏠'], people: ['People', '👥'], email: ['Email', '✉️'], settings: ['Settings', '⚙️'] };
   const active = ROUTE.name === 'contact' ? 'people' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
   const shell = h('div', { class: 'shell' }, [
-    h('header', { class: 'topbar' }, [
+    h('aside', { class: 'sidebar' }, [
       h('div', { class: 'brand', onclick: () => { location.hash = ''; } }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
-      h('input', { class: 'search global-search', placeholder: 'Search people, companies or what you talked about', oninput: e => { STATE.search = e.target.value.trim(); if (ROUTE.name === 'people' && window.__peopleLoad) window.__peopleLoad(); else location.hash = 'people'; } }),
-      h('nav', { class: 'nav-tabs' }, nav.map(n => h('button', { class: 'nav-btn' + (active === n ? ' active' : ''), onclick: () => { location.hash = n === 'home' ? '' : n; } }, [h('span', { class: 'ic' }, labels[n][1]), labels[n][0]]))),
-      h('div', { class: 'top-who' }, [
+      ...nav.map(n => h('button', { class: 'nav-btn' + (active === n ? ' active' : ''), onclick: () => { location.hash = n === 'home' ? '' : n; } }, [h('span', { class: 'ic' }, labels[n][1]), labels[n][0]])),
+      h('div', { class: 'sidebar-foot' }, [
         h('div', { class: 'who' }, esc(STATE.user.name || STATE.user.email)),
         h('div', { class: 'sync-line' }, 'Email is up to date. Last synced ' + relTime(STATE.user.last_sync) + (STATE.syncing ? ' · syncing…' : '')),
       ]),
     ]),
-    h('main', { class: 'main' }, views[ROUTE.name] ? views[ROUTE.name]() : views.home()),
+    h('main', { class: 'main' }, [
+      h('div', { class: 'search-row' }, [
+        h('input', { class: 'search global-search', placeholder: 'Search people, companies or what you talked about', oninput: e => { STATE.search = e.target.value.trim(); if (ROUTE.name === 'people' && window.__peopleLoad) window.__peopleLoad(); else location.hash = 'people'; } }),
+      ]),
+      h('div', { class: 'view' }, views[ROUTE.name] ? views[ROUTE.name]() : views.home()),
+    ]),
   ]);
   app.innerHTML = '';
   app.append(shell);

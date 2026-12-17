@@ -259,17 +259,10 @@ input{font-family:inherit}
   .ct-cols{grid-template-columns:1fr}
 }
 
-/* ---------- top header layout (mockup) ---------- */
-.shell{flex-direction:column;min-height:100vh}
-.topbar{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.86);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:10px 22px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-.topbar .brand{padding:0;font-size:16px;cursor:pointer}
-.topbar .brand .logo{width:30px;height:30px;font-size:15px}
-.global-search{max-width:430px;flex:1;padding:9px 14px;font-size:13.5px}
-.nav-tabs{display:flex;gap:4px;margin-left:auto}
-.nav-tabs .nav-btn{padding:8px 14px;font-size:13.5px;border-radius:10px;display:inline-flex}
-.top-who{margin-left:8px;text-align:right;font-size:12px;color:var(--muted);max-width:210px}
-.top-who .who{font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.top-who .sync-line{margin-top:2px}
+
+/* ---------- search row (mockup) ---------- */
+.search-row{padding:0 0 18px;display:flex;align-items:center}
+.search-row .global-search{max-width:560px}
 .main{flex:1;padding:26px 30px;max-width:1240px;width:100%;margin:0 auto}
 .home-date{color:var(--muted);font-size:13.5px;margin:2px 0 10px}
 .card-head-spread{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:14px}
@@ -308,10 +301,7 @@ input{font-family:inherit}
 
 /* ---------- responsive ---------- */
 @media (max-width:900px){
-  .topbar{padding:10px 14px}
-  .global-search{order:5;max-width:100%;flex-basis:100%}
-  .nav-tabs{margin-left:auto}
-  .top-who{display:none}
+  .search-row .global-search{max-width:100%}
   .home-cols{grid-template-columns:1fr}
   .email-wrap{grid-template-columns:1fr}
   .people-head{display:none}
