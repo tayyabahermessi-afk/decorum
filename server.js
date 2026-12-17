@@ -481,6 +481,43 @@ function keyRelationshipsFor(sub) {
   return [...groups.entries()].map(([category, people]) => ({ category, people }));
 }
 
+const CATEGORIES = ['Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
+const CAT_RE = {
+  Client: /client|customer|account\b/i,
+  Investor: /investor|invest|venture|\bvc\b|fund|angel|portfolio/i,
+  Partner: /partner|partnership/i,
+  Advisor: /advisor|adviser|mentor|consult|coach|board/i,
+  Vendor: /vendor|supplier|provider|contractor/i,
+};
+function contactCategory(c) {
+  const rel = String(c.rel_type || '');
+  if (CATEGORIES.includes(rel)) return rel;
+  const hay = [rel, String(c.role || ''), String(c.company || ''), String(c.ai_summary || ''), ...(JSON.parse(c.tags || '[]'))].filter(Boolean).join(' ');
+  for (const [cat, re] of Object.entries(CAT_RE)) if (re.test(hay)) return cat;
+  return 'Peer';
+}
+function contactImportance(c, now) {
+  if (c.is_key) return 'Key';
+  return (c.last_contact_at && now - c.last_contact_at < 30 * 86400e3) ? 'Active' : 'Occasional';
+}
+function contactStatus(c, attn, now) {
+  if (attn.has(c.email)) return 'Needs you';
+  if (!c.last_contact_at || now - c.last_contact_at > 14 * 86400e3) return 'Going quiet';
+  return 'Steady';
+}
+function topicsFor(sub, email) {
+  const set = new Set();
+  for (const i of db.prepare('SELECT ai_topics FROM interactions WHERE user_sub=? AND participants LIKE ?').all(sub, '%' + email + '%')) {
+    for (const t of JSON.parse(i.ai_topics || '[]')) set.add(String(t).toLowerCase());
+  }
+  return [...set];
+}
+function contactNextStep(sub, c) {
+  const i = db.prepare('SELECT ai_next, ai_summary FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(sub, '%' + c.email + '%');
+  if (i && i.ai_next) return { analyzed: true, next_step: String(i.ai_next) };
+  const analyzed = Boolean(c.ai_profile_at || c.ai_summary || (i && (i.ai_summary || i.ai_next)));
+  return { analyzed, next_step: '' };
+}
 // ---------------- sync ----------------
 const syncing = new Set();
 function countStats(user) {
@@ -769,11 +806,25 @@ const server = http.createServer(async (req, res) => {
       computeScores(user.google_sub);
       const wroteC = userWroteSet(user.google_sub);
       const q = (u.searchParams.get('q') || '').trim().toLowerCase();
-      let rows;
-      if (q) rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND (lower(name) LIKE ? OR lower(email) LIKE ? OR lower(company) LIKE ? OR lower(rel_type) LIKE ?) ORDER BY last_contact_at DESC').all(user.google_sub, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
-      else rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC').all(user.google_sub);
+      const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC').all(user.google_sub);
       const attnC = needsAttentionMap(user.google_sub);
-      return send(res, 200, JSON.stringify(rows.filter(c => realContact(c, wroteC)).map(c => ({ ...decorate(c), needs_attention: Boolean(attnC.get(c.email)) }))));
+      const now = Date.now();
+      const topicsCache = new Map();
+      const topicSet = email => { if (!topicsCache.has(email)) topicsCache.set(email, topicsFor(user.google_sub, email)); return topicsCache.get(email); };
+      let out = rows.filter(c => realContact(c, wroteC)).map(c => {
+        const meta = { ...decorate(c), needs_attention: Boolean(attnC.get(c.email)), needs_reason: attnC.get(c.email) || null,
+          category: contactCategory(c), importance: contactImportance(c, now), status: contactStatus(c, attnC, now) };
+        const ns = contactNextStep(user.google_sub, c);
+        meta.analyzed = ns.analyzed; meta.next_step = ns.next_step;
+        return meta;
+      });
+      if (q) out = out.filter(r => {
+        const hay = [r.name, r.email, r.company, r.role, r.rel_type, r.ai_summary, ...topicSet(r.email)].join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+      const impRank = { Key: 0, Active: 1, Occasional: 2 };
+      out.sort((a, b) => (impRank[a.importance] - impRank[b.importance]) || ((a.status === 'Needs you' ? 0 : 1) - (b.status === 'Needs you' ? 0 : 1)) || ((b.last_contact_at || 0) - (a.last_contact_at || 0)));
+      return send(res, 200, JSON.stringify(out));
     }
     if (u.pathname === '/api/contacts/key' && req.method === 'POST') {
       const b = JSON.parse(await readBody(req));
@@ -789,7 +840,9 @@ const server = http.createServer(async (req, res) => {
       const c = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
       if (!c) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
       const attnB = needsAttentionMap(user.google_sub);
-      return send(res, 200, JSON.stringify({ ...decorate(c), needs_attention: Boolean(attnB.get(c.email)) }));
+      const nowB = Date.now();
+      const nsB = contactNextStep(user.google_sub, c);
+      return send(res, 200, JSON.stringify({ ...decorate(c), needs_attention: Boolean(attnB.get(c.email)), needs_reason: attnB.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowB), status: contactStatus(c, attnB, nowB), analyzed: nsB.analyzed, next_step: nsB.next_step }));
     }
     if (u.pathname === '/api/contacts/detail' && req.method === 'GET') {
       const email = (u.searchParams.get('email') || '').toLowerCase();
@@ -808,7 +861,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (c.ai_insight && !insight) insight = JSON.parse(c.ai_insight);
       const attnD = needsAttentionMap(user.google_sub);
-      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)) }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
+      const nowD = Date.now();
+      const nsD = contactNextStep(user.google_sub, c);
+      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)), needs_reason: attnD.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowD), status: contactStatus(c, attnD, nowD), analyzed: nsD.analyzed, next_step: nsD.next_step }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
     }
     if (u.pathname === '/api/suggestions' && req.method === 'GET') {
       // engine suggestions: rebuilt from current data, persisted so Done works

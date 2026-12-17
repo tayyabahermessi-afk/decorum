@@ -333,20 +333,37 @@ const views = {
   contacts() {
     const c = h('div', {});
     c.append(h('h2', { style: 'margin:0 0 4px' }, 'Contacts'),
-      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Everyone you exchange email with — profiles and context built automatically.'));
-    const box = h('input', { class: 'search', placeholder: 'Search by name, company, or role…', oninput: e => { const t = setTimeout(() => load(e.target.value), 220); e.target._t && clearTimeout(e.target._t); e.target._t = t; } });
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Everyone you exchange email with — categories, importance and status, built from your history.'));
+    const box = h('input', { class: 'search', placeholder: 'Search by name, company, or topics…', oninput: e => { clearTimeout(e.target._t); e.target._t = setTimeout(load, 220); } });
     c.append(box);
-    const list = h('div', { class: 'card', style: 'padding:8px 12px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading contacts…'])]);
+    const cats = ['All', 'Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
+    let activeCat = 'All';
+    const keyOnly = { v: false };
+    const pillRow = h('div', { class: 'pill-tabs', style: 'margin:12px 0 4px' }, cats.map(cat => h('button', { class: 'pill' + (cat === 'All' ? ' active' : ''), onclick: e => { activeCat = cat; pillRow.querySelectorAll('.pill').forEach(p => p.classList.toggle('active', p.textContent === cat)); load(); } }, cat)));
+    c.append(pillRow);
+    const keyBox = h('label', { class: 'key-check' }, [
+      h('input', { type: 'checkbox', onchange: () => { keyOnly.v = keyBox.querySelector('input').checked; load(); } }),
+      h('span', {}, 'Key only'),
+    ]);
+    c.append(h('div', { class: 'spread', style: 'margin:8px 0 14px' }, [keyBox]));
+    const count = h('div', { class: 'muted small', style: 'margin:0 0 10px' }, '');
+    c.append(count);
+    const list = h('div', { class: 'card', style: 'padding:8px 14px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading contacts…'])]);
     c.append(list);
-    function load(q) {
+    async function load() {
+      const q = box.value.trim();
       list.innerHTML = '<div class="empty"><span class="spinner"></span>Loading contacts…</div>';
-      api('/api/contacts' + (q ? '?q=' + encodeURIComponent(q) : '')).then(rows => {
+      try {
+        let rows = await api('/api/contacts' + (q ? '?q=' + encodeURIComponent(q) : ''));
+        if (activeCat !== 'All') rows = rows.filter(r => r.category === activeCat);
+        if (keyOnly.v) rows = rows.filter(r => r.importance === 'Key');
+        count.textContent = rows.length === 1 ? '1 person' : rows.length + ' people';
         list.innerHTML = '';
-        if (!rows.length) list.append(h('div', { class: 'empty' }, 'No contacts yet. Hit Sync now in Settings, or wait for the automatic refresh.'));
-        for (const r of rows) list.append(contactRow(r));
-      }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+        if (!rows.length) { list.append(h('div', { class: 'empty' }, 'No one matches these filters.')); return; }
+        for (const r of rows) list.append(contactRowFull(r));
+      } catch (e) { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); }
     }
-    load('');
+    load();
     return c;
   },
   contact() {
@@ -365,9 +382,12 @@ const views = {
           h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
           h('div', { class: 'chips' }, [
             ct.is_key ? h('span', { class: 'chip key-chip' }, '★ Key') : null,
+            ct.category ? h('span', { class: 'chip cat-' + ct.category.toLowerCase() }, esc(ct.category)) : null,
+            ct.importance ? h('span', { class: 'chip imp-' + ct.importance.toLowerCase() }, esc(ct.importance)) : null,
+            ct.status ? h('span', { class: 'chip st-' + ct.status.toLowerCase().replace(/\s+/g, '-') }, esc(ct.status)) : null,
             ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
             ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
-            h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}${ct.needs_attention ? ' · Needs attention' : ''}`),
+            h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}`),
           ]),
         ]),
         h('div', { style: 'text-align:right' }, [
@@ -378,6 +398,7 @@ const views = {
       ]);
       body.append(head);
       if (ct.ai_summary) body.append(h('div', { class: 'card' }, [h('span', { class: 'ai-tag' }, '✦ AI profile'), h('p', { style: 'margin:0;font-size:14px;line-height:1.6' }, esc(ct.ai_summary))]));
+      if (ct.next_step) body.append(h('div', { class: 'card' }, [h('span', { class: 'ai-tag' }, '✦ Suggested next step'), h('p', { style: 'margin:0;font-size:14px;line-height:1.6' }, esc(ct.next_step))]));
       if (d.insight) {
         const ins = d.insight;
         body.append(h('div', { class: 'card' }, [
@@ -466,6 +487,30 @@ function contactRow(c, mini = false) {
       c.needs_attention ? h('span', { class: 'need-dot', title: 'Needs attention' }, '●') : null,
       relTime(c.last_contact_at),
     ]),
+  ]);
+  return row;
+}
+
+function contactRowFull(c) {
+  const roleCo = [c.role, c.company].filter(Boolean).join(' · ');
+  const sub = roleCo || c.rel_type || 'No context yet — opening will build it';
+  const nextTxt = c.next_step
+    ? 'Next: ' + esc(c.next_step)
+    : (c.analyzed ? 'No next step yet' : 'Not analyzed yet');
+  const row = h('div', { class: 'contact-row', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(c.email); } }, [
+    avatar(c.name),
+    h('div', { class: 'contact-main' }, [
+      h('div', { class: 'contact-name' }, [esc(c.name || c.email), c.is_key ? h('span', { class: 'star' }, ' ★') : null]),
+      h('div', { class: 'contact-sub' }, esc(sub)),
+      h('div', { class: 'chips', style: 'margin-top:7px' }, [
+        h('span', { class: 'chip cat-' + c.category.toLowerCase() }, esc(c.category)),
+        h('span', { class: 'chip imp-' + c.importance.toLowerCase() }, esc(c.importance)),
+        h('span', { class: 'chip st-' + c.status.toLowerCase().replace(/\s+/g, '-') }, esc(c.status)),
+        c.needs_attention ? h('span', { class: 'chip st-needs-you' }, 'Needs you') : null,
+      ]),
+      h('div', { class: 'contact-next' }, nextTxt),
+    ]),
+    h('div', { class: 'last-tag' }, relTime(c.last_contact_at)),
   ]);
   return row;
 }
