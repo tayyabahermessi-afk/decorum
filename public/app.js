@@ -55,6 +55,7 @@ function parseRoute() {
   const parts = hsh.split('/').filter(Boolean);
   if (!parts.length) return { name: 'home' };
   if (parts[0] === 'contacts' && parts[1]) return { name: 'contact', email: decodeURIComponent(parts[1]) };
+  if (parts[0] === 'thread' && parts[1]) return { name: 'thread', thread: decodeURIComponent(parts[1]) };
   return { name: parts[0] };
 }
 
@@ -64,7 +65,7 @@ function render() {
   if (!STATE.user) { app.innerHTML = ''; app.append(hero()); prepareGoogleLink(); return; }
   const nav = ['home', 'conversations', 'contacts', 'suggestions', 'settings'];
   const labels = { home: ['Dashboard', '🏠'], conversations: ['Conversations', '💬'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
-  const active = ROUTE.name === 'contact' ? 'contacts' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
+  const active = ROUTE.name === 'contact' || ROUTE.name === 'thread' ? 'conversations' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
   const shell = h('div', { class: 'shell' }, [
     h('aside', { class: 'sidebar' }, [
       h('div', { class: 'brand' }, [h('div', { class: 'logo' }, '🧭'), 'Decorum']),
@@ -289,7 +290,7 @@ const views = {
       if (!d.recent.length) recCard.append(h('div', { class: 'empty' }, 'No conversations yet \u2014 sync will bring them in.'));
       for (const i of d.recent) {
         const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
-        recCard.append(h('div', { class: 'conv-row', onclick: () => { if (other) location.hash = 'contacts/' + encodeURIComponent(other); } }, [
+        recCard.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
           h('div', { class: 'conv-main' }, [
             h('div', { class: 'conv-subj' }, esc(i.subject)),
             i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
@@ -319,7 +320,7 @@ const views = {
       if (!rows.length) list.append(h('div', { class: 'empty' }, 'No conversations yet — sync will bring them in.'));
       for (const i of rows) {
         const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
-        list.append(h('div', { class: 'conv-row', onclick: () => { if (other) location.hash = 'contacts/' + encodeURIComponent(other); } }, [
+        list.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
           h('div', { class: 'conv-main' }, [
             h('div', { class: 'conv-subj' }, esc(i.subject)),
             i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
@@ -372,54 +373,198 @@ const views = {
     c.append(h('button', { class: 'back', onclick: () => { location.hash = 'contacts'; } }, '← Contacts'));
     const body = h('div', {}, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Building profile…'])]);
     c.append(body);
-    api('/api/contacts/detail?email=' + encodeURIComponent(email)).then(d => {
-      const ct = d.contact;
-      body.innerHTML = '';
-      const head = h('div', { class: 'contact-head' }, [
-        avatar(ct.name, 58),
-        h('div', { style: 'flex:1;min-width:0' }, [
-          h('h1', {}, esc(ct.name || ct.email)),
-          h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
-          h('div', { class: 'chips' }, [
-            ct.is_key ? h('span', { class: 'chip key-chip' }, '★ Key') : null,
-            ct.category ? h('span', { class: 'chip cat-' + ct.category.toLowerCase() }, esc(ct.category)) : null,
-            ct.importance ? h('span', { class: 'chip imp-' + ct.importance.toLowerCase() }, esc(ct.importance)) : null,
-            ct.status ? h('span', { class: 'chip st-' + ct.status.toLowerCase().replace(/\s+/g, '-') }, esc(ct.status)) : null,
-            ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
-            ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
-            h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}`),
+    const reload = () => {
+      body.innerHTML = '<div class="empty"><span class="spinner"></span>Building profile…</div>';
+      api('/api/contacts/detail?email=' + encodeURIComponent(email)).then(d => {
+        const ct = d.contact;
+        body.innerHTML = '';
+        const head = h('div', { class: 'contact-head' }, [
+          avatar(ct.name, 58),
+          h('div', { style: 'flex:1;min-width:0' }, [
+            h('h1', {}, esc(ct.name || ct.email)),
+            h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
+            h('div', { class: 'chips' }, [
+              ct.is_key ? h('span', { class: 'chip key-chip' }, '★ Key') : null,
+              ct.category ? h('span', { class: 'chip cat-' + ct.category.toLowerCase() }, esc(ct.category)) : null,
+              ct.importance ? h('span', { class: 'chip imp-' + ct.importance.toLowerCase() }, esc(ct.importance)) : null,
+              ct.status ? h('span', { class: 'chip st-' + ct.status.toLowerCase().replace(/\s+/g, '-') }, esc(ct.status)) : null,
+              ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
+              ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
+              h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}`),
+            ]),
           ]),
-        ]),
-        h('div', { style: 'text-align:right' }, [
-          h('div', { class: 'score-pill ' + scorePill(ct.score) }, `Relationship ${ct.score}`),
-          h('a', { class: 'btn btn-ghost btn-small', style: 'margin-top:10px', href: 'https://mail.google.com/mail/u/0/#inbox?q=' + encodeURIComponent(ct.email), target: '_blank' }, 'Open in Gmail ↗'),
-          h('button', { class: 'btn btn-ghost btn-small key-btn' + (ct.is_key ? ' active' : ''), style: 'margin-top:8px;width:100%', onclick: async e => { e.target.disabled = true; try { const r = await api('/api/contacts/key', { method: 'POST', body: JSON.stringify({ email: ct.email }) }); e.target.textContent = r.is_key ? '★ Key ✓' : '☆ Mark as key'; e.target.classList.toggle('active', !!r.is_key); } catch (err) { alert(err.message); } e.target.disabled = false; } }, ct.is_key ? '★ Key ✓' : '☆ Mark as key'),
-        ]),
-      ]);
-      body.append(head);
-      if (ct.ai_summary) body.append(h('div', { class: 'card' }, [h('span', { class: 'ai-tag' }, '✦ AI profile'), h('p', { style: 'margin:0;font-size:14px;line-height:1.6' }, esc(ct.ai_summary))]));
-      if (ct.next_step) body.append(h('div', { class: 'card' }, [h('span', { class: 'ai-tag' }, '✦ Suggested next step'), h('p', { style: 'margin:0;font-size:14px;line-height:1.6' }, esc(ct.next_step))]));
-      if (d.insight) {
-        const ins = d.insight;
-        body.append(h('div', { class: 'card' }, [
-          h('span', { class: 'ai-tag' }, '✦ Relationship insight'),
-          h('div', { class: 'insight-box' }, [
-            ins.health ? h('p', { style: 'margin:0 0 8px' }, esc(ins.health)) : null,
-            ins.strengths && ins.strengths.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Working well: '), esc(ins.strengths.join(' · '))]) : null,
-            ins.risks && ins.risks.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Watch out: '), esc(ins.risks.join(' · '))]) : null,
-            ins.next_step ? h('p', { style: 'margin:8px 0 0' }, [h('b', {}, 'Suggested next step: '), esc(ins.next_step)]) : null,
+        ]);
+        body.append(head);
+        const main = h('div', { class: 'ct-main' });
+        const side = h('div', { class: 'ct-side' });
+        body.append(h('div', { class: 'ct-cols' }, [main, side]));
+        // ---- main: suggested next step ----
+        if (ct.step && ct.step.id) {
+          const step = ct.step;
+          let ans = 'Talk first';
+          let ta;
+          const draftForAnswer = (draft, a) => {
+            const b = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
+            if (a === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + b;
+            if (a === 'No') return "No \u2014 I'd rather not for now.\n\n" + b;
+            return "Let's talk this through before we decide.\n\n" + b;
+          };
+          const note = h('div', { class: 'draft-note' });
+          const stepCard = h('div', { class: 'card' }, [
+            h('h2', {}, 'Suggested next step'),
+            h('div', { class: 'step-sentence' }, esc(step.sentence)),
+            h('div', { class: 'step-actions', style: 'margin-top:10px' }, [
+              h('button', { class: 'btn btn-primary btn-small', onclick: () => {
+                stepCard.querySelector('.draft-wrap').style.display = 'block';
+                stepCard.querySelector('.step-actions').style.display = 'none';
+                if (ct.decision) stepCard.querySelector('.decision').style.display = 'block';
+              } }, 'Write the reply'),
+              h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
+              h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
+            ]),
+            h('div', { class: 'draft-wrap', style: 'display:none' }, [
+              ct.decision ? h('div', { class: 'decision' }, [
+                h('div', { class: 'decision-lbl' }, 'Your answer'),
+                h('div', { class: 'decision-opts' }, ['Talk first', 'Yes', 'No'].map(o => h('button', { class: 'opt' + (o === 'Talk first' ? ' active' : ''), onclick: e => { ans = o; e.target.parentElement.querySelectorAll('.opt').forEach(b => b.classList.toggle('active', b.textContent === o)); ta.value = draftForAnswer(ct.draft, ans); } }, o))),
+                h('div', { class: 'decision-note' }, 'This is only a draft — you choose what to send.'),
+              ]) : null,
+              ta = h('textarea', { class: 'draft', rows: 5 }),
+              h('div', { class: 'step-actions', style: 'margin-top:10px' }, [
+                h('button', { class: 'btn btn-primary btn-small', onclick: () => {
+                  note.innerHTML = '';
+                  note.append(h('div', { class: 'draft-kept' }, [
+                    h('div', {}, 'Draft ready — nothing was sent yet. Copy it, or refine it here:'),
+                    h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [
+                      h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
+                    ]),
+                  ]));
+                } }, 'Send'),
+                h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
+                h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
+              ]),
+              note,
+            ]),
+          ]);
+          if (ta) ta.value = draftForAnswer(ct.draft, ans);
+          main.append(stepCard);
+        }
+        // ---- main: relationship analysis ----
+        const anaCard = h('div', { class: 'card' }, [h('h2', {}, 'Relationship analysis')]);
+        main.append(anaCard);
+        if (ct.email_count < 3) {
+          anaCard.append(h('div', { class: 'muted small' }, 'There is too little email to analyze yet.'));
+        } else {
+          anaCard.append(h('div', { class: 'ana-base' }, `Based on ${ct.email_count} emails`));
+          if (ct.ai_summary) anaCard.append(h('p', { class: 'ana-sum' }, esc(sentenceLimit(ct.ai_summary, 3))));
+          const bars = h('div', { class: 'bars' }, []);
+          const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+          const max = Math.max(1, ...ct.monthly);
+          for (let i = 0; i < 12; i++) {
+            bars.append(h('div', { class: 'bar-col', title: months[i] + ': ' + ct.monthly[i] }, [
+              h('div', { class: 'bar-track' }, [h('div', { class: 'bar', style: 'height:' + Math.round(ct.monthly[i] / max * 100) + '%' })]),
+              h('div', { class: 'bar-lbl' }, months[i]),
+            ]));
+          }
+          anaCard.append(h('div', { class: 'bars-label' }, 'Emails per month this year'));
+          anaCard.append(bars);
+          if (ct.points && ct.points.length) {
+            anaCard.append(h('div', { class: 'points' }, ct.points.map(pt => h('div', { class: 'point' }, [
+              h('span', { class: 'point-label' }, esc(pt.label)),
+              h('span', { class: 'point-text' }, esc(pt.text + ' ')),
+              h('a', { class: 'point-src', href: '#thread/' + encodeURIComponent(pt.thread_id), onclick: e => { e.stopPropagation(); } }, 'from the email →'),
+            ]))));
+          }
+        }
+        // ---- main: conversations ----
+        const convCard = h('div', { class: 'card' }, [h('h2', {}, 'Conversations')]);
+        main.append(convCard);
+        if (!d.history.length) convCard.append(h('div', { class: 'empty' }, 'No conversations found.'));
+        for (const i of d.history) convCard.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
+          h('div', { class: 'conv-main' }, [
+            h('div', { class: 'conv-subj' }, esc(i.subject)),
+            i.summary ? h('div', { class: 'conv-sum' }, esc(sentenceLimit(i.summary, 1))) : null,
           ]),
+          h('div', { class: 'conv-date' }, fmtDate(i.last_date) + (i.direction === 'out' ? ' · you wrote' : '')),
         ]));
-      }
-      const tl = h('div', { class: 'card' }, [h('h2', {}, 'Conversation history')]);
-      body.append(tl);
-      if (!d.history.length) tl.append(h('div', { class: 'empty' }, 'No conversations found.'));
-      for (const i of d.history) tl.append(h('div', { class: 'tl-item' }, [
-        h('div', { class: 'tl-date' }, fmtDate(i.last_date) + (i.direction === 'out' ? ' · you wrote' : '')),
-        h('div', { class: 'tl-subj' }, esc(i.subject)),
-        i.summary ? h('div', { class: 'tl-sum' }, '✦ ' + esc(i.summary)) : null,
-        i.next ? h('div', { class: 'tl-next' }, 'Next: ' + esc(i.next)) : null,
-        i.topics && i.topics.length ? h('div', { class: 'chips', style: 'margin-top:8px' }, i.topics.map(t => h('span', { class: 'chip' }, esc(t)))) : null,
+        // ---- side: menus ----
+        const catOpts = ['Auto', 'Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
+        const impOpts = ['Auto', 'Key', 'Active', 'Occasional'];
+        const freqOpts = ['Auto', 'Weekly', 'Monthly', 'Quarterly', 'Yearly', 'Rarely'];
+        const menu = (label, opts, cur, onpick) => h('label', { class: 'field' }, [
+          h('span', { class: 'field-lbl' }, label),
+          h('select', { onchange: e => onpick(e.target.value) }, opts.map(o => h('option', { value: o, selected: o === (cur || 'Auto') ? 'selected' : null }, o === 'Auto' ? 'Auto (Decorum)' : o))),
+        ]);
+        const menusCard = h('div', { class: 'card' }, [
+          h('h2', {}, 'Settings'),
+          menu('Category', catOpts, ct.user_category, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, category: v === 'Auto' ? null : v }) }); reload(); }),
+          menu('Importance', impOpts, ct.user_importance, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, importance: v === 'Auto' ? null : v }) }); reload(); }),
+          menu('Keep in touch', freqOpts, ct.user_frequency, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, frequency: v === 'Auto' ? null : v }) }); reload(); }),
+          h('div', { class: 'muted small', style: 'margin-top:8px' }, 'Your choice always wins over automatic analysis.'),
+        ]);
+        side.append(menusCard);
+        // ---- side: open loops ----
+        const loopsCard = h('div', { class: 'card' }, [h('h2', {}, 'Open loops')]);
+        const hasLoops = ct.loops && (ct.loops.owes.length || ct.loops.waiting.length || ct.loops.promises.length);
+        if (!hasLoops) loopsCard.append(h('div', { class: 'muted small', style: 'padding:4px 0' }, 'Nothing open right now.'));
+        else {
+          if (ct.loops.owes.length) {
+            loopsCard.append(h('div', { class: 'loop-h' }, 'You owe a reply'));
+            for (const l of ct.loops.owes) loopsCard.append(loopRow(l, 'owe'));
+          }
+          if (ct.loops.promises.length) {
+            loopsCard.append(h('div', { class: 'loop-h' }, 'You promised'));
+            for (const l of ct.loops.promises) loopsCard.append(loopRow(l, 'promise'));
+          }
+          if (ct.loops.waiting.length) {
+            loopsCard.append(h('div', { class: 'loop-h' }, 'Waiting for'));
+            for (const l of ct.loops.waiting) loopsCard.append(loopRow(l, 'wait'));
+          }
+        }
+        side.append(loopsCard);
+        // ---- side: notes ----
+        let taNotes;
+        const notesCard = h('div', { class: 'card' }, [
+          h('h2', {}, 'Notes'),
+          taNotes = h('textarea', { class: 'draft', rows: 4, placeholder: 'Anything worth remembering about this relationship…' }),
+          h('div', { style: 'margin-top:10px' }, [
+            h('button', { class: 'btn btn-primary btn-small', onclick: async e => { e.target.disabled = true; try { await api('/api/contacts/notes', { method: 'POST', body: JSON.stringify({ email, notes: taNotes.value }) }); e.target.textContent = 'Saved ✓'; } catch (err) { alert(err.message); } setTimeout(() => { e.target.textContent = 'Save note'; e.target.disabled = false; }, 1800); } }, 'Save note'),
+          ]),
+        ]);
+        taNotes.value = ct.notes || '';
+        side.append(notesCard);
+        if (d.insight) {
+          const ins = d.insight;
+          main.append(h('div', { class: 'card' }, [
+            h('span', { class: 'ai-tag' }, '✦ Relationship insight'),
+            h('div', { class: 'insight-box' }, [
+              ins.health ? h('p', { style: 'margin:0 0 8px' }, esc(ins.health)) : null,
+              ins.strengths && ins.strengths.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Working well: '), esc(ins.strengths.join(' · '))]) : null,
+              ins.risks && ins.risks.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Watch out: '), esc(ins.risks.join(' · '))]) : null,
+              ins.next_step ? h('p', { style: 'margin:8px 0 0' }, [h('b', {}, 'Suggested next step: '), esc(ins.next_step)]) : null,
+            ]),
+          ]));
+        }
+      }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+    };
+    reload();
+    return c;
+  },
+  thread() {
+    const tid = ROUTE.thread;
+    const c = h('div', {});
+    c.append(h('button', { class: 'back', onclick: () => { location.hash = 'conversations'; } }, '← Conversations'));
+    const body = h('div', {}, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading thread…'])]);
+    c.append(body);
+    api('/api/thread?thread_id=' + encodeURIComponent(tid)).then(d => {
+      body.innerHTML = '';
+      body.append(h('div', { class: 'card' }, [
+        h('h2', {}, esc(d.subject || '(no subject)')),
+        h('div', { class: 'muted small', style: 'margin-bottom:12px' }, 'Thread · ' + d.messages.length + ' message' + (d.messages.length === 1 ? '' : 's')),
+        ...d.messages.slice().reverse().map(m => h('div', { class: 'tl-item' }, [
+          h('div', { class: 'tl-date' }, [fmtDate(m.internal_date), h('span', { style: 'margin-left:8px;opacity:.8' }, esc(m.from_name || m.from_addr))]),
+          h('div', { class: 'tl-subj' }, esc(m.subject || '(no subject)')),
+          h('div', { class: 'email-body' }, esc(m.body || m.snippet || '')),
+        ])),
       ]));
     }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
     return c;
@@ -512,6 +657,23 @@ function contactRowFull(c) {
     h('div', { class: 'last-tag' }, relTime(c.last_contact_at)),
   ]);
   return row;
+}
+
+function loopRow(l, kind) {
+  const icon = kind === 'owe' ? '↩' : kind === 'promise' ? '✋' : '⏳';
+  return h('div', { class: 'loop-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(l.thread_id); } }, [
+    h('span', { class: 'loop-ic' }, icon),
+    h('div', { class: 'loop-main' }, [
+      h('div', { class: 'loop-subj' }, esc(l.subject || '(no subject)')),
+      h('div', { class: 'loop-date' }, relTime(l.last_date)),
+    ]),
+  ]);
+}
+function sentenceLimit(text, max) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  const parts = t.split(/(?<=[.!?])\s+/).filter(Boolean);
+  return parts.slice(0, max).join(' ').trim();
 }
 
 function afterRender() {

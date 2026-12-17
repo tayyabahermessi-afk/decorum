@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 try { db.exec('ALTER TABLE suggestions ADD COLUMN sig TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE contacts ADD COLUMN is_key INTEGER DEFAULT 0'); } catch (e) {}
 try { db.exec('ALTER TABLE suggestions ADD COLUMN snoozed_until INTEGER DEFAULT 0'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN user_category TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN user_importance TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN user_frequency TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN notes TEXT'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sug_sig ON suggestions(user_sub, sig)'); } catch (e) {}
 for (const sql of [
   'CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_sub, internal_date)',
@@ -490,6 +494,7 @@ const CAT_RE = {
   Vendor: /vendor|supplier|provider|contractor/i,
 };
 function contactCategory(c) {
+  if (c.user_category && CATEGORIES.includes(c.user_category)) return c.user_category;
   const rel = String(c.rel_type || '');
   if (CATEGORIES.includes(rel)) return rel;
   const hay = [rel, String(c.role || ''), String(c.company || ''), String(c.ai_summary || ''), ...(JSON.parse(c.tags || '[]'))].filter(Boolean).join(' ');
@@ -497,6 +502,7 @@ function contactCategory(c) {
   return 'Peer';
 }
 function contactImportance(c, now) {
+  if (c.user_importance) return c.user_importance;
   if (c.is_key) return 'Key';
   return (c.last_contact_at && now - c.last_contact_at < 30 * 86400e3) ? 'Active' : 'Occasional';
 }
@@ -518,6 +524,101 @@ function contactNextStep(sub, c) {
   const analyzed = Boolean(c.ai_profile_at || c.ai_summary || (i && (i.ai_summary || i.ai_next)));
   return { analyzed, next_step: '' };
 }
+// ---------------- contact analysis (profile page) ----------------
+function messagesWithContact(sub, email) {
+  return db.prepare(`SELECT msg_id, thread_id, internal_date, from_addr, from_name, subject, body, snippet FROM messages WHERE user_sub=? AND (from_addr=? OR instr(to_addrs, ?)) ORDER BY internal_date ASC`).all(sub, email, '"' + email + '"');
+}
+function latestThreadFor(sub, email) {
+  const i = db.prepare('SELECT thread_id, subject FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(sub, '%' + email + '%');
+  return i ? i.thread_id : null;
+}
+function sentenceSummary(text, max = 3) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  const parts = t.split(/(?<=[.!?])\s+/).filter(Boolean);
+  return parts.slice(0, max).join(' ').trim();
+}
+function monthlyEmails(messages, year) {
+  const counts = new Array(12).fill(0);
+  for (const m of messages) {
+    const d = new Date(m.internal_date);
+    if (d.getFullYear() === year) counts[d.getMonth()]++;
+  }
+  return counts;
+}
+function contactAnalysis(sub, user, c) {
+  const now = Date.now();
+  const attn = needsAttentionMap(sub);
+  const msgs = messagesWithContact(sub, c.email);
+  const year = new Date().getFullYear();
+  const monthly = monthlyEmails(msgs, year);
+  const reason = attn.get(c.email) || null;
+  const latestTid = latestThreadFor(sub, c.email);
+  const points = [];
+  // outstanding: what the user owes
+  if (reason === 'reply') {
+    const t = db.prepare('SELECT thread_id, subject FROM interactions WHERE user_sub=? AND participants LIKE ? AND direction=? ORDER BY last_date DESC LIMIT 1').get(sub, '%' + c.email + '%', 'in');
+    if (t) points.push({ kind: 'outstanding', label: 'Outstanding', text: 'You owe ' + (c.name || c.email) + ' a reply to \u201C' + t.subject + '\u201D.', thread_id: t.thread_id });
+  } else if (reason === 'promise') {
+    const t = db.prepare("SELECT thread_id, subject, ai_next FROM interactions WHERE user_sub=? AND participants LIKE ? AND ai_next IS NOT NULL AND ai_next!='' ORDER BY last_date DESC LIMIT 1").get(sub, '%' + c.email + '%');
+    if (t && t.ai_next) points.push({ kind: 'outstanding', label: 'Outstanding', text: 'You said you would: ' + t.ai_next + '.', thread_id: t.thread_id });
+  } else if (reason === 'overdue') {
+    points.push({ kind: 'outstanding', label: 'Outstanding', text: 'It has been ' + relDays(c.last_contact_at) + ' days since you last connected.', thread_id: latestTid });
+  }
+  // changing: activity trend
+  const cutoff = now - 90 * 86400e3;
+  const recent = msgs.filter(m => m.internal_date >= cutoff).length;
+  const prior = msgs.filter(m => m.internal_date < cutoff).length;
+  const trendThread = msgs.length ? msgs[msgs.length - 1].thread_id : latestTid;
+  if (trendThread) {
+    const txt = recent > prior ? 'The relationship is becoming more active this quarter.' : (prior > recent ? 'The relationship is quieter than it used to be.' : 'The level of contact is holding steady.');
+    points.push({ kind: 'changing', label: 'Changing', text: txt, thread_id: trendThread });
+  }
+  // why this importance
+  const imp = contactImportance(c, now);
+  const whyTid = msgs.length ? msgs[msgs.length - 1].thread_id : latestTid;
+  if (whyTid) {
+    const txt = imp === 'Key' ? 'Key because you marked this person.' : imp === 'Active' ? 'Active because you exchanged email in the last 30 days.' : 'Occasional because contact is infrequent or older than 30 days.';
+    points.push({ kind: 'importance', label: 'Why ' + imp, text: txt, thread_id: whyTid });
+  }
+  return { email_count: msgs.length, monthly, points: points.filter(p => p.thread_id), latest_thread: latestTid };
+}
+function contactLoops(sub, c) {
+  const now = Date.now();
+  const loops = { owes: [], waiting: [], promises: [] };
+  const rows = db.prepare('SELECT thread_id, subject, direction, last_date, ai_next FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(sub, '%' + c.email + '%');
+  const seen = new Set();
+  for (const r of rows) {
+    if (seen.has(r.thread_id)) continue;
+    seen.add(r.thread_id);
+    if (r.direction === 'in' && now - r.last_date < 30 * 86400e3) loops.owes.push({ thread_id: r.thread_id, subject: r.subject, last_date: r.last_date });
+    if (r.direction === 'out' && now - r.last_date < 30 * 86400e3) loops.waiting.push({ thread_id: r.thread_id, subject: r.subject, last_date: r.last_date });
+    if (r.ai_next && String(r.ai_next).trim()) loops.promises.push({ thread_id: r.thread_id, subject: r.ai_next, last_date: r.last_date });
+  }
+  return loops;
+}
+function openSuggestionFor(sub, email) {
+  return db.prepare("SELECT * FROM suggestions WHERE user_sub=? AND contact_email=? AND done=0 AND kind IN ('attention','reconnect','followup','ai') AND (snoozed_until IS NULL OR snoozed_until=0 OR snoozed_until<?) ORDER BY id DESC LIMIT 1").get(sub, email, Date.now()) || null;
+}
+function stepSentenceFor(sub, c) {
+  const now = Date.now();
+  const attn = needsAttentionMap(sub);
+  const reason = attn.get(c.email) || null;
+  const nm = c.name || c.email;
+  let sug = openSuggestionFor(sub, c.email);
+  if (reason && !sug) {
+    const sig = crypto.createHash('sha1').update(sub + '|attention|' + c.email).digest('hex');
+    db.prepare('INSERT OR IGNORE INTO suggestions(user_sub,contact_email,kind,text,created,sig) VALUES(?,?,?,?,?,?)')
+      .run(sub, c.email, 'attention', 'Attention needed: ' + (c.name || c.email), now, sig);
+    sug = openSuggestionFor(sub, c.email);
+  }
+  if (reason === 'reply' && sug) return { reason: 'reply', sentence: 'Reply to ' + nm + ' \u2014 you owe them an answer from your recent exchange.', id: sug.id };
+  if (reason === 'promise' && sug) return { reason: 'promise', sentence: 'Follow up on your promise to ' + nm + '.', id: sug.id };
+  if (reason === 'overdue' && sug) return { reason: 'overdue', sentence: 'Reconnect with ' + nm + ' \u2014 it has been ' + relDays(c.last_contact_at) + ' days.', id: sug.id };
+  if (sug) return { reason: sug.kind, sentence: String(sug.text || ''), id: sug.id };
+  return null;
+}
+
 // ---------------- sync ----------------
 const syncing = new Set();
 function countStats(user) {
@@ -835,6 +936,35 @@ const server = http.createServer(async (req, res) => {
       db.prepare('UPDATE contacts SET is_key=? WHERE user_sub=? AND email=?').run(nv, user.google_sub, email);
       return send(res, 200, JSON.stringify({ ok: true, is_key: nv }));
     }
+    if (u.pathname === '/api/contacts/prefs' && req.method === 'POST') {
+      const b = JSON.parse(await readBody(req));
+      const email = (b.email || '').toLowerCase();
+      const pc = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
+      if (!pc) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
+      const sets = [];
+      if ('category' in b) { pc.user_category = b.category || null; sets.push('user_category=?'); }
+      if ('importance' in b) { pc.user_importance = b.importance || null; sets.push('user_importance=?'); if (b.importance === 'Key') { pc.is_key = 1; sets.push('is_key=1'); } else if (b.importance) { pc.is_key = 0; sets.push('is_key=0'); } }
+      if ('frequency' in b) { pc.user_frequency = b.frequency || null; sets.push('user_frequency=?'); }
+      if (sets.length) db.prepare(`UPDATE contacts SET ${sets.join(',')}, updated=? WHERE user_sub=? AND email=?`).run(pc.user_category || null, pc.user_importance || null, pc.user_frequency || null, Date.now(), user.google_sub, email);
+      return send(res, 200, JSON.stringify({ ok: true }));
+    }
+    if (u.pathname === '/api/contacts/notes' && req.method === 'POST') {
+      const b = JSON.parse(await readBody(req));
+      const email = (b.email || '').toLowerCase();
+      const nc = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
+      if (!nc) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
+      db.prepare('UPDATE contacts SET notes=?, updated=? WHERE user_sub=? AND email=?').run(String(b.notes || '').slice(0, 4000), Date.now(), user.google_sub, email);
+      return send(res, 200, JSON.stringify({ ok: true }));
+    }
+    if (u.pathname === '/api/thread' && req.method === 'GET') {
+      const tid = (u.searchParams.get('thread_id') || '').trim();
+      if (!tid) return send(res, 400, JSON.stringify({ error: 'Missing thread_id.' }));
+      const owned = db.prepare('SELECT 1 FROM interactions WHERE user_sub=? AND thread_id=?').get(user.google_sub, tid);
+      if (!owned) return send(res, 404, JSON.stringify({ error: 'Thread not found.' }));
+      const msgs = db.prepare('SELECT msg_id, from_addr, from_name, internal_date, subject, body, snippet FROM messages WHERE user_sub=? AND thread_id=? ORDER BY internal_date ASC').all(user.google_sub, tid);
+      const int = db.prepare('SELECT subject, participants FROM interactions WHERE user_sub=? AND thread_id=?').get(user.google_sub, tid);
+      return send(res, 200, JSON.stringify({ thread_id: tid, subject: int ? int.subject : '', participants: int ? JSON.parse(int.participants || '[]') : [], messages: msgs }));
+    }
     if (u.pathname === '/api/contacts/by-email' && req.method === 'GET') {
       const email = (u.searchParams.get('email') || '').toLowerCase();
       const c = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
@@ -863,7 +993,18 @@ const server = http.createServer(async (req, res) => {
       const attnD = needsAttentionMap(user.google_sub);
       const nowD = Date.now();
       const nsD = contactNextStep(user.google_sub, c);
-      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)), needs_reason: attnD.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowD), status: contactStatus(c, attnD, nowD), analyzed: nsD.analyzed, next_step: nsD.next_step }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
+      const analysis = contactAnalysis(user.google_sub, user, c);
+      const loops = contactLoops(user.google_sub, c);
+      const step = stepSentenceFor(user.google_sub, c);
+      let draft = null;
+      if (step) {
+        const latest = db.prepare('SELECT subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(user.google_sub, '%' + c.email + '%');
+        const reason = (step.reason === 'attention') ? 'overdue' : step.reason;
+        draft = draftFor(c, reason, latest, user);
+        const decision = asksDecision(latest);
+        if (decision) draft = "Let's talk this through before we decide.\n\n" + draft;
+      }
+      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)), needs_reason: attnD.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowD), status: contactStatus(c, attnD, nowD), analyzed: nsD.analyzed, next_step: nsD.next_step, user_category: c.user_category || '', user_importance: c.user_importance || '', user_frequency: c.user_frequency || '', notes: c.notes || '', is_key: c.is_key ? 1 : 0, email_count: analysis.email_count, monthly: analysis.monthly, points: analysis.points, loops, step, draft, decision: asksDecision(db.prepare('SELECT subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(user.google_sub, '%' + c.email + '%')) }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
     }
     if (u.pathname === '/api/suggestions' && req.method === 'GET') {
       // engine suggestions: rebuilt from current data, persisted so Done works
