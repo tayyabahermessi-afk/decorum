@@ -359,7 +359,9 @@ const views = {
   contact() {
     const email = ROUTE.email;
     const c = h('div', {});
-    c.append(h('button', { class: 'back', onclick: () => { location.hash = 'people'; } }, '← People'));
+    const backFrom = (window.__prevHash || '').replace(/^#\/?/, '').split('/')[0];
+    const backLabel = ({ people: 'People', email: 'Email', settings: 'Settings', contacts: 'Contacts', thread: 'Back', conversations: 'Back' }[backFrom] || 'Home');
+    c.append(h('button', { class: 'back', onclick: () => { location.hash = 'people'; } }, '← ' + backLabel));
     const body = h('div', {}, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Building profile…'])]);
     c.append(body);
     const reload = () => {
@@ -373,6 +375,7 @@ const views = {
           h('div', { style: 'flex:1;min-width:0' }, [
             h('h1', {}, esc(ct.name || ct.email)),
             h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
+            h('div', { class: 'chips' }, [['Category', ct.category], ['Importance', ct.importance], ['Status', ct.status]].map(([k, v]) => h('span', { class: 'chip' }, [h('b', {}, k + ': '), esc(v || '—')]))),
           ]),
         ]);
         body.append(head);
@@ -414,9 +417,10 @@ const views = {
                 h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
                   const btn = e.target;
                   btn.disabled = true; btn.textContent = 'Sending…';
-                  const subj = String(step.title || ct.name || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
+                  const rawSubj = String(ct.latest_subject || '').replace(/^(Re|Fwd|FW|RE|FWD):\s*/i, '').trim();
+                  const subj = rawSubj ? 'Re: ' + rawSubj : 'Re: ' + String(ct.name || 'there');
                   try {
-                    await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: ct.email || '', subject: 'Re: ' + subj, body: ta.value, threadId: null }) });
+                    await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: ct.email || '', subject: subj, body: ta.value, threadId: ct.latest_thread || null }) });
                     note.innerHTML = '';
                     note.append(h('div', { class: 'draft-kept sent' }, '✓ Sent \u2014 it is now in your Gmail Sent folder.'));
                     if (step.id) { try { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'done' }) }); } catch (e2) {} }
@@ -440,22 +444,21 @@ const views = {
         // ---- main: relationship analysis ----
         const anaCard = h('div', { class: 'card' }, [h('h2', {}, 'Relationship analysis')]);
         main.append(anaCard);
+        anaCard.append(h('div', { class: 'ana-base' }, `Based on ${ct.email_count} emails`));
+        const score = Math.max(0, Math.min(100, ct.score || 0));
+        const scoreTier = score >= 65 ? 'good' : score >= 40 ? 'warm' : 'cool';
+        const scoreWord = score >= 65 ? 'Strong' : score >= 40 ? 'Warm' : 'Cool';
+        const lastTxt = ct.last_contact_days == null ? 'never contacted' : (ct.last_contact_days === 0 ? 'contacted today' : 'last contact ' + ct.last_contact_days + (ct.last_contact_days === 1 ? ' day' : ' days') + ' ago');
+        anaCard.append(h('div', { class: 'meter' }, [
+          h('div', { class: 'meter-head' }, [h('span', { class: 'meter-title' }, 'Relationship meter'), h('span', { class: 'meter-score' }, score + '/100')]),
+          h('div', { class: 'meter-track' }, [h('div', { class: 'meter-fill ' + scoreTier, style: 'width:' + score + '%' }, '')]),
+          h('div', { class: 'meter-lbl' }, scoreWord + ' · ' + lastTxt),
+        ]));
         if (ct.email_count < 3) {
           anaCard.append(h('div', { class: 'muted small' }, 'There is too little email to analyze yet.'));
         } else {
-          anaCard.append(h('div', { class: 'ana-base' }, `Based on ${ct.email_count} emails`));
           if (ct.ai_summary) anaCard.append(h('p', { class: 'ana-sum' }, esc(sentenceLimit(ct.ai_summary, 3))));
-          const bars = h('div', { class: 'bars' }, []);
-          const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-          const max = Math.max(1, ...ct.monthly);
-          for (let i = 0; i < 12; i++) {
-            bars.append(h('div', { class: 'bar-col', title: months[i] + ': ' + ct.monthly[i] }, [
-              h('div', { class: 'bar-track' }, [h('div', { class: 'bar', style: 'height:' + Math.round(ct.monthly[i] / max * 100) + '%' })]),
-              h('div', { class: 'bar-lbl' }, months[i]),
-            ]));
-          }
-          anaCard.append(h('div', { class: 'bars-label' }, 'Emails per month this year'));
-          anaCard.append(bars);
+          else anaCard.append(h('div', { class: 'muted small' }, 'Not analyzed yet.'));
           if (ct.points && ct.points.length) {
             anaCard.append(h('div', { class: 'points' }, ct.points.map(pt => h('div', { class: 'point' }, [
               h('span', { class: 'point-label' }, esc(pt.label)),
@@ -464,11 +467,24 @@ const views = {
             ]))));
           }
         }
+        if (d.aiPending && !d.insight) anaCard.append(h('div', { class: 'muted small', style: 'margin-top:10px' }, 'Analyzing this relationship in the background — refresh in a minute to see it.'));
+        if (d.insight) {
+          const ins = d.insight;
+          main.append(h('div', { class: 'card' }, [
+            h('span', { class: 'ai-tag' }, '✦ Relationship insight'),
+            h('div', { class: 'insight-box' }, [
+              ins.health ? h('p', { style: 'margin:0 0 8px' }, esc(ins.health)) : null,
+              ins.strengths && ins.strengths.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Working well: '), esc(ins.strengths.join(' · '))]) : null,
+              ins.risks && ins.risks.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Watch out: '), esc(ins.risks.join(' · '))]) : null,
+              ins.next_step ? h('p', { style: 'margin:8px 0 0' }, [h('b', {}, 'Suggested next step: '), esc(ins.next_step)]) : null,
+            ]),
+          ]));
+        }
         // ---- main: conversations ----
         const convCard = h('div', { class: 'card' }, [h('h2', {}, 'Conversations')]);
         main.append(convCard);
         if (!d.history.length) convCard.append(h('div', { class: 'empty' }, 'No conversations found.'));
-        for (const i of d.history) convCard.append(h('div', { class: 'conv-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); } }, [
+        for (const i of d.history) convCard.append(h('div', { class: 'conv-row', tabindex: '0', role: 'button', onclick: () => { location.hash = 'thread/' + encodeURIComponent(i.thread_id); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); location.hash = 'thread/' + encodeURIComponent(i.thread_id); } } }, [
           h('div', { class: 'conv-main' }, [
             h('div', { class: 'conv-subj' }, esc(i.subject)),
             i.summary ? h('div', { class: 'conv-sum' }, esc(sentenceLimit(i.summary, 1))) : null,
@@ -481,7 +497,7 @@ const views = {
         const freqOpts = ['Auto', 'Weekly', 'Monthly', 'Quarterly', 'Yearly', 'Rarely'];
         const menu = (label, opts, cur, onpick) => h('label', { class: 'field' }, [
           h('span', { class: 'field-lbl' }, label),
-          h('select', { onchange: e => onpick(e.target.value) }, opts.map(o => h('option', { value: o, selected: o === (cur || 'Auto') ? 'selected' : null }, o === 'Auto' ? 'Auto (Decorum)' : o))),
+          h('select', { onchange: async e => { const sel = e.target; const prev = sel.value; try { await onpick(sel.value); } catch (err) { alert('Could not save: ' + err.message); sel.value = prev; } } }, opts.map(o => h('option', { value: o, selected: o === (cur || 'Auto') ? 'selected' : null }, o === 'Auto' ? 'Auto (Decorum)' : o))),
         ]);
         const menusCard = h('div', { class: 'card' }, [
           h('h2', {}, 'Settings'),
@@ -521,19 +537,8 @@ const views = {
         ]);
         taNotes.value = ct.notes || '';
         side.append(notesCard);
-        if (d.insight) {
-          const ins = d.insight;
-          main.append(h('div', { class: 'card' }, [
-            h('span', { class: 'ai-tag' }, '✦ Relationship insight'),
-            h('div', { class: 'insight-box' }, [
-              ins.health ? h('p', { style: 'margin:0 0 8px' }, esc(ins.health)) : null,
-              ins.strengths && ins.strengths.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Working well: '), esc(ins.strengths.join(' · '))]) : null,
-              ins.risks && ins.risks.length ? h('p', { style: 'margin:4px 0' }, [h('b', {}, 'Watch out: '), esc(ins.risks.join(' · '))]) : null,
-              ins.next_step ? h('p', { style: 'margin:8px 0 0' }, [h('b', {}, 'Suggested next step: '), esc(ins.next_step)]) : null,
-            ]),
-          ]));
-        }
-      }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
+
+      }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, ['Error: ' + esc(e.message), h('button', { class: 'btn btn-ghost btn-small', style: 'margin-left:10px', onclick: reload }, 'Retry')])); });
     };
     reload();
     return c;
@@ -721,7 +726,8 @@ function peopleRowFull(c) {
 
 function loopRow(l, kind) {
   const icon = kind === 'owe' ? '↩' : kind === 'promise' ? '✋' : '⏳';
-  return h('div', { class: 'loop-row', onclick: () => { location.hash = 'thread/' + encodeURIComponent(l.thread_id); } }, [
+  const open = () => { location.hash = 'thread/' + encodeURIComponent(l.thread_id); };
+  return h('div', { class: 'loop-row', tabindex: '0', role: 'button', onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } } }, [
     h('span', { class: 'loop-ic' }, icon),
     h('div', { class: 'loop-main' }, [
       h('div', { class: 'loop-subj' }, esc(l.subject || '(no subject)')),
@@ -745,6 +751,8 @@ async function boot() {
     STATE = await api('/api/state');
   } catch (e) { STATE = { user: null, oauthConfigured: false }; }
   render();
-  window.addEventListener('hashchange', render);
+  let lastHash = location.hash;
+  window.__prevHash = '';
+  window.addEventListener('hashchange', () => { window.__prevHash = lastHash; lastHash = location.hash; render(); });
 }
 boot();

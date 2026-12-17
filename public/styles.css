@@ -225,6 +225,16 @@ input{font-family:inherit}
 .ana-sum{font-size:14px;line-height:1.6;color:#3d4663;margin:0 0 14px}
 .bars-label{font-size:11.5px;color:var(--muted);font-weight:600;margin:0 0 6px}
 .bars{display:flex;gap:6px;align-items:flex-end;height:96px;margin-bottom:16px;border-bottom:1px solid var(--line);padding:0 2px}
+.meter{margin:2px 0 16px}
+.meter-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.meter-title{font-size:12.5px;font-weight:700;color:var(--accent-dark);text-transform:uppercase;letter-spacing:.03em}
+.meter-score{font-weight:800;font-size:18px;color:var(--accent-dark)}
+.meter-track{height:10px;border-radius:20px;background:var(--line);overflow:hidden}
+.meter-fill{height:100%;border-radius:20px;transition:width .4s}
+.meter-fill.good{background:var(--good)}
+.meter-fill.warm{background:var(--warn)}
+.meter-fill.cool{background:var(--bad)}
+.meter-lbl{font-size:12px;color:var(--muted);margin-top:6px}
 .bar-col{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end}
 .bar-track{flex:1;width:100%;display:flex;align-items:flex-end}
 .bar{width:100%;background:linear-gradient(180deg,var(--accent),#8a94e8);border-radius:4px 4px 0 0;min-height:2px}

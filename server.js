@@ -596,6 +596,10 @@ function contactNextStep(sub, c) {
 function messagesWithContact(sub, email) {
   return db.prepare(`SELECT msg_id, thread_id, internal_date, from_addr, from_name, subject, body, snippet FROM messages WHERE user_sub=? AND (from_addr=? OR instr(to_addrs, ?)) ORDER BY internal_date ASC`).all(sub, email, '"' + email + '"');
 }
+function realMessagesWithContact(sub, email) {
+  const promoThreads = new Set(db.prepare('SELECT thread_id FROM interactions WHERE user_sub=?').all(sub).filter(i => isPromoInteraction(i)).map(i => i.thread_id));
+  return messagesWithContact(sub, email).filter(m => !promoThreads.has(m.thread_id));
+}
 function latestThreadFor(sub, email) {
   const i = db.prepare('SELECT thread_id, subject FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(sub, '%' + email + '%');
   return i ? i.thread_id : null;
@@ -617,7 +621,7 @@ function monthlyEmails(messages, year) {
 function contactAnalysis(sub, user, c) {
   const now = Date.now();
   const attn = needsAttentionMap(sub);
-  const msgs = messagesWithContact(sub, c.email);
+  const msgs = realMessagesWithContact(sub, c.email);
   const year = new Date().getFullYear();
   const monthly = monthlyEmails(msgs, year);
   const reason = attn.get(c.email) || null;
@@ -654,14 +658,16 @@ function contactAnalysis(sub, user, c) {
 function contactLoops(sub, c) {
   const now = Date.now();
   const loops = { owes: [], waiting: [], promises: [] };
-  const rows = db.prepare('SELECT thread_id, subject, direction, last_date, ai_next FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(sub, '%' + c.email + '%');
+  const rows = db.prepare('SELECT thread_id, subject, direction, last_date, ai_next FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(sub, '%' + c.email + '%').filter(i => !isPromoInteraction(i));
   const seen = new Set();
   for (const r of rows) {
     if (seen.has(r.thread_id)) continue;
     seen.add(r.thread_id);
     if (r.direction === 'in' && now - r.last_date < 30 * 86400e3) loops.owes.push({ thread_id: r.thread_id, subject: r.subject, last_date: r.last_date });
-    if (r.direction === 'out' && now - r.last_date < 30 * 86400e3) loops.waiting.push({ thread_id: r.thread_id, subject: r.subject, last_date: r.last_date });
-    if (r.ai_next && String(r.ai_next).trim()) loops.promises.push({ thread_id: r.thread_id, subject: r.ai_next, last_date: r.last_date });
+    else if (r.direction === 'out' && now - r.last_date < 30 * 86400e3) {
+      if (r.ai_next && String(r.ai_next).trim()) loops.promises.push({ thread_id: r.thread_id, subject: r.ai_next, last_date: r.last_date });
+      else loops.waiting.push({ thread_id: r.thread_id, subject: r.subject, last_date: r.last_date });
+    }
   }
   return loops;
 }
@@ -673,6 +679,7 @@ function stepSentenceFor(sub, c) {
   const attn = needsAttentionMap(sub);
   const reason = attn.get(c.email) || null;
   const nm = c.name || c.email;
+  if (!reason) return null; // shared rule: no suggested step unless the person actually needs you
   let sug = openSuggestionFor(sub, c.email);
   if (reason && !sug) {
     const sig = crypto.createHash('sha1').update(sub + '|attention|' + c.email).digest('hex');
@@ -837,7 +844,7 @@ async function contactProfile(user, contact, interactions) {
   return j;
 }
 async function relationshipInsight(user, contact) {
-  const hist = db.prepare('SELECT subject, ai_summary, ai_topics, last_date, direction FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 10').all(user.google_sub, `%${contact.email}%`);
+  const hist = db.prepare('SELECT subject, ai_summary, ai_topics, last_date, direction FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 10').all(user.google_sub, `%${contact.email}%`).filter(i => !isPromoInteraction(i));
   const sys = 'You are a relationship analyst for a personal CRM. From the email history, return ONLY JSON: {"health":"one sentence on the current state of the relationship","strengths":["..."],"risks":["..."],"next_step":"one concrete, natural way to stay connected, or null","score_delta":<integer -10..10 adjusting the base score>}. Be specific and human.';
   const j = await aiJSON(sys, JSON.stringify({ name: contact.name, email: contact.email, last_contact_days: relDays(contact.last_contact_at), history: hist.map(h => ({ date: new Date(h.last_date).toISOString().slice(0, 10), subject: h.subject, summary: h.ai_summary || '', direction: h.direction })) }));
   return j;
@@ -1044,33 +1051,46 @@ const server = http.createServer(async (req, res) => {
       const email = (u.searchParams.get('email') || '').toLowerCase();
       const c = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
       if (!c) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
-      const hist = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(user.google_sub, `%${email}%`);
-      const needProfile = !c.ai_profile_at || Date.now() - c.ai_profile_at > 7 * 86400e3;
+      const hist = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC').all(user.google_sub, `%${email}%`).filter(i => !isPromoInteraction(i));
       let insight = null;
-      if (aiReady() && (!c.ai_insight_at || Date.now() - c.ai_insight_at > 7 * 86400e3)) {
-        try { const ins = await relationshipInsight(user, c); insight = ins; db.prepare('UPDATE contacts SET ai_insight=?, ai_insight_at=? WHERE user_sub=? AND email=?').run(JSON.stringify(ins), Date.now(), user.google_sub, email); }
-        catch (e) { console.warn('insight failed', e.message); }
+      if (c.ai_insight) { try { insight = JSON.parse(c.ai_insight); } catch (e) { console.warn('bad ai_insight', email, e.message); insight = null; } }
+      const needProfile = !c.ai_profile_at || Date.now() - c.ai_profile_at > 7 * 86400e3;
+      const needInsight = aiReady() && (!c.ai_insight_at || Date.now() - c.ai_insight_at > 7 * 86400e3);
+      let aiPending = false;
+      if (aiReady() && (needProfile || needInsight)) {
+        aiPending = true;
+        (async () => {
+          try {
+            if (needInsight) {
+              const ins = await relationshipInsight(user, c);
+              db.prepare('UPDATE contacts SET ai_insight=?, ai_insight_at=? WHERE user_sub=? AND email=?').run(JSON.stringify(ins), Date.now(), user.google_sub, email);
+            }
+            if (needProfile) {
+              const p = await contactProfile(user, c, hist);
+              const keep = (prev, next) => (next && String(next).trim()) ? next : prev;
+              let tags = c.tags ? JSON.parse(c.tags) : [];
+              if (Array.isArray(p.tags) && p.tags.length) tags = p.tags;
+              db.prepare('UPDATE contacts SET company=?, role=?, rel_type=?, ai_summary=?, tags=?, ai_profile_at=? WHERE user_sub=? AND email=?').run(keep(c.company, p.company), keep(c.role, p.role), keep(c.rel_type, p.rel_type), keep(c.ai_summary, p.summary), JSON.stringify(tags), Date.now(), user.google_sub, email);
+            }
+          } catch (e) { console.warn('background ai failed', email, e.message); }
+        })();
       }
-      if (aiReady() && needProfile) {
-        try { const p = await contactProfile(user, c, hist); db.prepare('UPDATE contacts SET company=?, role=?, rel_type=?, ai_summary=?, tags=?, ai_profile_at=? WHERE user_sub=? AND email=?').run(p.company || null, p.role || null, p.rel_type || null, p.summary || null, JSON.stringify(p.tags || []), Date.now(), user.google_sub, email); c.company = p.company || c.company; c.role = p.role || c.role; c.rel_type = p.rel_type || c.rel_type; c.ai_summary = p.summary || c.ai_summary; c.tags = JSON.stringify(p.tags || []); }
-        catch (e) { console.warn('profile failed', e.message); }
-      }
-      if (c.ai_insight && !insight) insight = JSON.parse(c.ai_insight);
       const attnD = needsAttentionMap(user.google_sub);
       const nowD = Date.now();
       const nsD = contactNextStep(user.google_sub, c);
       const analysis = contactAnalysis(user.google_sub, user, c);
       const loops = contactLoops(user.google_sub, c);
       const step = stepSentenceFor(user.google_sub, c);
+      const latest = db.prepare('SELECT thread_id, subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(user.google_sub, '%' + c.email + '%');
       let draft = null;
+      let decision = false;
       if (step) {
-        const latest = db.prepare('SELECT subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(user.google_sub, '%' + c.email + '%');
         const reason = (step.reason === 'attention') ? 'overdue' : step.reason;
         draft = draftFor(c, reason, latest, user);
-        const decision = asksDecision(latest);
+        decision = asksDecision(latest);
         if (decision) draft = "Let's talk this through before we decide.\n\n" + draft;
       }
-      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)), needs_reason: attnD.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowD), status: contactStatus(c, attnD, nowD), analyzed: nsD.analyzed, next_step: nsD.next_step, user_category: c.user_category || '', user_importance: c.user_importance || '', user_frequency: c.user_frequency || '', notes: c.notes || '', is_key: c.is_key ? 1 : 0, email_count: analysis.email_count, monthly: analysis.monthly, points: analysis.points, loops, step, draft, decision: asksDecision(db.prepare('SELECT subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(user.google_sub, '%' + c.email + '%')) }, insight, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
+      return send(res, 200, JSON.stringify({ contact: { ...decorate(c), needs_attention: Boolean(attnD.get(c.email)), needs_reason: attnD.get(c.email) || null, category: contactCategory(c), importance: contactImportance(c, nowD), status: contactStatus(c, attnD, nowD), analyzed: nsD.analyzed, next_step: nsD.next_step, user_category: c.user_category || '', user_importance: c.user_importance || '', user_frequency: c.user_frequency || '', notes: c.notes || '', is_key: c.is_key ? 1 : 0, email_count: analysis.email_count, monthly: analysis.monthly, points: analysis.points, latest_thread: analysis.latest_thread, latest_subject: latest ? latest.subject : '', loops, step, draft, decision }, insight, aiPending, history: hist.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), next: i.ai_next, last_date: i.last_date, direction: i.direction, msg_count: i.msg_count })) }));
     }
     if (u.pathname === '/api/suggestions' && req.method === 'GET') {
       // engine suggestions: rebuilt from current data, persisted so Done works
