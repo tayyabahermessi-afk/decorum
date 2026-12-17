@@ -7,10 +7,11 @@ const h = (tag, attrs = {}, children = []) => {
     else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else if (v !== null && v !== undefined) e.setAttribute(k, v);
   }
-  for (const c of [].concat(children)) if (c) e.append(c.nodeType ? c : document.createTextNode(c));
+  for (const c of [].concat(children)) if (c !== null && c !== undefined && c !== false && c !== '') e.append(c.nodeType ? c : document.createTextNode(c));
   return e;
 };
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// h() inserts children as text nodes, which are already safe; escaping here too showed "&amp;" on screen.
+const esc = s => String(s ?? '');
 const fmtDate = ms => ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '—';
 const relTime = ms => {
   if (!ms) return 'never';
@@ -105,7 +106,7 @@ function hero() {
       !STATE.oauthConfigured
         ? h('div', { class: 'empty' }, 'Google login is not configured yet. The app owner needs to add the OAuth client.')
         : h('a', { class: 'btn-google', href: '#', target: '_top', onclick: startGoogleSignIn }, [h('span', { html: '<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>' }), 'Continue with Google']),
-      h('div', { class: 'hero-note' }, 'Read-only access to your Gmail. Analysis and suggestions are generated with AI, on-device in this app.'),
+      h('div', { class: 'hero-note' }, 'Decorum reads your Gmail and sends only the emails you approve. Email text is sent to Google Gemini for analysis.'),
     ]),
   ]);
 }
@@ -188,6 +189,13 @@ function briefPasses(briefText, list, contacts, ownName) {
   return true;
 }
 
+// puts the chosen answer after the greeting, not above it
+const ANSWER_TEXT = { 'Talk first': "I'd like to talk this through before we decide. Do you have time for a short call?", Yes: "Yes, I'd like to go ahead.", No: "I'd rather not go ahead for now." };
+function draftForAnswer(draft, answer) {
+  const [greeting, opening, ...rest] = String(draft || '').split('\n\n');
+  return [greeting, [opening, ANSWER_TEXT[answer]].filter(Boolean).join(' '), ...rest].join('\n\n');
+}
+
 const views = {
   people() {
     const c = h('div', {});
@@ -243,8 +251,8 @@ const views = {
           avatar(ct.name, 58),
           h('div', { style: 'flex:1;min-width:0' }, [
             h('h1', {}, esc(ct.name || ct.email)),
-            h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
-            h('div', { class: 'chips' }, [['Category', ct.category], ['Importance', ct.importance], ['Status', ct.status]].map(([k, v]) => h('span', { class: 'chip' }, [h('b', {}, k + ': '), esc(v || '—')]))),
+            h('div', { class: 'sub' }, [/@no-email\.signature$/.test(ct.email) ? 'No email in signature' : esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
+            headChips(ct),
           ]),
         ]);
         body.append(head);
@@ -256,12 +264,6 @@ const views = {
           const step = ct.step;
           let ans = 'Talk first';
           let ta;
-          const draftForAnswer = (draft, a) => {
-            const b = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
-            if (a === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + b;
-            if (a === 'No') return "No \u2014 I'd rather not for now.\n\n" + b;
-            return "Let's talk this through before we decide.\n\n" + b;
-          };
           const note = h('div', { class: 'draft-note' });
           const stepCard = h('div', { class: 'card' }, [
             h('h2', {}, 'Suggested next step'),
@@ -307,7 +309,7 @@ const views = {
               note,
             ]),
           ]);
-          if (ta) ta.value = draftForAnswer(ct.draft, ans);
+          if (ta) ta.value = ct.decision ? draftForAnswer(ct.draft, ans) : (ct.draft || '');
           main.append(stepCard);
         }
         // ---- main: relationship analysis ----
@@ -360,52 +362,38 @@ const views = {
           ]),
           h('div', { class: 'conv-date' }, fmtDate(i.last_date) + (i.direction === 'out' ? ' · you wrote' : '')),
         ]));
-        // ---- side: menus ----
-        const catOpts = ['Auto', 'Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
-        const impOpts = ['Auto', 'Key', 'Active', 'Occasional'];
-        const freqOpts = ['Auto', 'Weekly', 'Monthly', 'Quarterly', 'Yearly', 'Rarely'];
-        const menu = (label, opts, cur, onpick) => h('label', { class: 'field' }, [
-          h('span', { class: 'field-lbl' }, label),
-          h('select', { onchange: async e => { const sel = e.target; const prev = sel.value; try { await onpick(sel.value); } catch (err) { alert('Could not save: ' + err.message); sel.value = prev; } } }, opts.map(o => h('option', { value: o, selected: o === (cur || 'Auto') ? 'selected' : null }, o === 'Auto' ? 'Auto (Decorum)' : o))),
-        ]);
-        const menusCard = h('div', { class: 'card' }, [
+        // ---- side: settings, always showing the values in use; nothing changes until Save ----
+        const fields = {
+          category: { label: 'Category', opts: ['Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'] },
+          importance: { label: 'Importance', opts: ['Key', 'Active', 'Occasional'] },
+          frequency: { label: 'Keep in touch', opts: ['Weekly', 'Monthly', 'Quarterly', 'Yearly', 'Rarely'] },
+        };
+        const saved = { category: ct.category, importance: ct.importance, frequency: ct.frequency };
+        const selects = {};
+        const changes = () => Object.fromEntries(Object.keys(fields).filter(k => selects[k].value !== saved[k]).map(k => [k, selects[k].value]));
+        const saveNote = h('div', { class: 'muted small', style: 'margin-top:8px', role: 'status' }, 'Chosen from their emails until you change them.');
+        const saveBtn = h('button', { class: 'btn btn-primary btn-small', disabled: 'disabled', onclick: async () => {
+          const changed = changes();
+          saveBtn.disabled = true; saveBtn.textContent = 'Saving…';
+          try {
+            await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, ...changed }) });
+            Object.assign(saved, changed);
+            saveNote.textContent = 'Saved ✓';
+            const now = await api('/api/contacts/by-email?email=' + encodeURIComponent(email)).catch(() => null);
+            if (now) head.querySelector('.chips').replaceWith(headChips(now));
+          } catch (err) { saveNote.textContent = 'Could not save: ' + err.message; }
+          saveBtn.textContent = 'Save'; saveBtn.disabled = !Object.keys(changes()).length;
+        } }, 'Save');
+        const onEdit = () => { const n = Object.keys(changes()).length; saveBtn.disabled = !n; saveNote.textContent = n ? 'You have unsaved changes.' : 'No changes to save.'; };
+        side.append(h('div', { class: 'card' }, [
           h('h2', {}, 'Settings'),
-          menu('Category', catOpts, ct.user_category, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, category: v === 'Auto' ? null : v }) }); reload(); }),
-          menu('Importance', impOpts, ct.user_importance, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, importance: v === 'Auto' ? null : v }) }); reload(); }),
-          menu('Keep in touch', freqOpts, ct.user_frequency, async v => { await api('/api/contacts/prefs', { method: 'POST', body: JSON.stringify({ email, frequency: v === 'Auto' ? null : v }) }); reload(); }),
-          h('div', { class: 'muted small', style: 'margin-top:8px' }, 'Your choice always wins over automatic analysis.'),
-        ]);
-        side.append(menusCard);
-        // ---- side: open loops ----
-        const loopsCard = h('div', { class: 'card' }, [h('h2', {}, 'Open loops')]);
-        const hasLoops = ct.loops && (ct.loops.owes.length || ct.loops.waiting.length || ct.loops.promises.length);
-        if (!hasLoops) loopsCard.append(h('div', { class: 'muted small', style: 'padding:4px 0' }, 'Nothing open right now.'));
-        else {
-          if (ct.loops.owes.length) {
-            loopsCard.append(h('div', { class: 'loop-h' }, 'You owe a reply'));
-            for (const l of ct.loops.owes) loopsCard.append(loopRow(l, 'owe'));
-          }
-          if (ct.loops.promises.length) {
-            loopsCard.append(h('div', { class: 'loop-h' }, 'You promised'));
-            for (const l of ct.loops.promises) loopsCard.append(loopRow(l, 'promise'));
-          }
-          if (ct.loops.waiting.length) {
-            loopsCard.append(h('div', { class: 'loop-h' }, 'Waiting for'));
-            for (const l of ct.loops.waiting) loopsCard.append(loopRow(l, 'wait'));
-          }
-        }
-        side.append(loopsCard);
-        // ---- side: notes ----
-        let taNotes;
-        const notesCard = h('div', { class: 'card' }, [
-          h('h2', {}, 'Notes'),
-          taNotes = h('textarea', { class: 'draft', rows: 4, placeholder: 'Anything worth remembering about this relationship…' }),
-          h('div', { style: 'margin-top:10px' }, [
-            h('button', { class: 'btn btn-primary btn-small', onclick: async e => { e.target.disabled = true; try { await api('/api/contacts/notes', { method: 'POST', body: JSON.stringify({ email, notes: taNotes.value }) }); e.target.textContent = 'Saved ✓'; } catch (err) { alert(err.message); } setTimeout(() => { e.target.textContent = 'Save note'; e.target.disabled = false; }, 1800); } }, 'Save note'),
-          ]),
-        ]);
-        taNotes.value = ct.notes || '';
-        side.append(notesCard);
+          ...Object.entries(fields).map(([k, f]) => h('label', { class: 'field' }, [
+            h('span', { class: 'field-lbl' }, f.label),
+            selects[k] = h('select', { onchange: onEdit }, f.opts.map(o => h('option', { value: o, selected: o === saved[k] ? 'selected' : null }, o))),
+          ])),
+          h('div', { style: 'margin-top:12px' }, [saveBtn]),
+          saveNote,
+        ]));
 
       }).catch(e => { body.innerHTML = ''; body.append(h('div', { class: 'empty' }, ['Error: ' + esc(e.message), h('button', { class: 'btn btn-ghost btn-small', style: 'margin-left:10px', onclick: reload }, 'Retry')])); });
     };
@@ -414,17 +402,11 @@ const views = {
   },
   email() {
     const openTid = ROUTE.thread || null;
-    const draftForAnswer = (draft, ans) => {
-      const b = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
-      if (ans === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + b;
-      if (ans === 'No') return "No \u2014 I'd rather not for now.\n\n" + b;
-      return "Let's talk this through before we decide.\n\n" + b;
-    };
     const c = h('div', {});
     c.append(h('div', { class: 'spread', style: 'margin:0 0 4px' }, [
       h('h2', { style: 'margin:0' }, 'Email'),
     ]),
-    h('div', { class: 'muted small', style: 'margin-bottom:14px' }, 'Threads with people you also wrote to — newsletters and no-reply senders are hidden.'));
+    h('div', { class: 'muted small', style: 'margin-bottom:14px' }, 'Conversations with the people in your network. Newsletters and no-reply senders are hidden.'));
     const wrap = h('div', { class: 'email-wrap' });
     c.append(wrap);
     const list = h('div', { class: 'card email-list' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading threads…'])]);
@@ -443,17 +425,19 @@ const views = {
           ]),
           h('div', { class: 'conv-side' }, [
             h('div', { class: 'conv-date' }, relTime(i.last_date)),
-            h('span', { class: 'conv-badge ' + (i.direction === 'in' ? 'need' : 'ok') }, i.direction === 'in' ? 'Needs a reply' : 'You wrote'),
+            h('span', { class: 'conv-badge ' + (i.needs === 'reply' || i.needs === 'promise' ? 'need' : 'ok') }, ({ reply: 'Needs a reply', promise: 'You promised', waiting: 'Waiting on them' })[i.needs] || 'No reply needed'),
           ]),
         ]));
       }
     }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
 
+    let threadSubject = '';
     function loadThread(tid) {
       threadPane.innerHTML = '<div class="empty"><span class="spinner"></span>Loading thread…</div>';
       contactPane.innerHTML = '<div class="empty"><span class="spinner"></span>Loading contact…</div>';
       api('/api/thread?thread_id=' + encodeURIComponent(tid)).then(d => {
         const other = (d.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
+        threadSubject = d.subject || '';
         threadPane.innerHTML = '';
         threadPane.append(h('h2', {}, esc(d.subject || '(no subject)')),
           h('div', { class: 'muted small', style: 'margin-bottom:12px' }, d.messages.length + ' message' + (d.messages.length === 1 ? '' : 's')),
@@ -497,7 +481,8 @@ const views = {
             h('div', { class: 'decision-note' }, 'This is only a draft — you choose what to send.'),
           ]));
           ta = h('textarea', { class: 'draft', rows: 5 });
-          ta.value = draftForAnswer(ct.draft, ans);
+          ta.value = ct.decision ? draftForAnswer(ct.draft, ans) : (ct.draft || '');
+          api('/api/drafts?email=' + encodeURIComponent(ct.email) + '&thread_id=' + encodeURIComponent(openTid || '')).then(dr => { if (dr.body) ta.value = dr.body; }).catch(() => {});
           const note = h('div', { class: 'draft-note' });
           contactPane.append(h('div', { class: 'ec-block' }, [
             h('div', { class: 'ec-lbl' }, 'Suggested reply'),
@@ -506,7 +491,7 @@ const views = {
               h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
                 const btn = e.target;
                 btn.disabled = true; btn.textContent = 'Sending…';
-                const subj = String(step.title || ct.name || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
+                const subj = String(threadSubject || ct.latest_subject || 'our conversation').replace(/^(re|fwd?):\s*/i, '');
                 try {
                   await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: ct.email || email, subject: 'Re: ' + subj, body: ta.value, threadId: openTid }) });
                   note.innerHTML = '';
@@ -519,7 +504,7 @@ const views = {
                 }
               } }, 'Send'),
               h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
-              h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Saved ✓'; } catch (err) { e.target.textContent = 'Save failed'; } } }, 'Save draft'),
+              h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await api('/api/drafts', { method: 'POST', body: JSON.stringify({ email: ct.email, threadId: openTid, body: ta.value }) }); e.target.textContent = 'Saved ✓'; } catch (err) { e.target.textContent = 'Save failed'; } } }, 'Save draft'),
             ]),
             note,
           ]));
@@ -549,7 +534,7 @@ const views = {
             h('button', { class: 'btn btn-primary', onclick: async e => { e.target.disabled = true; e.target.innerHTML = '<span class="spinner"></span>Syncing…'; try { const out = await api('/api/sync', { method: 'POST' }); e.target.textContent = out.newMsgs ? `Synced · ${out.newMsgs} new messages` : 'All caught up ✓'; } catch (err) { e.target.textContent = 'Failed: ' + err.message; } setTimeout(() => { e.target.textContent = 'Sync now'; e.target.disabled = false; }, 2500); } }, 'Sync now'),
           ]),
         ]),
-        h('div', { class: 'muted small', style: 'margin-top:14px;line-height:1.6' }, 'Decorum reads your Gmail (read-only) to build contacts and conversation context. New mail is picked up automatically when you open the app and on a background schedule. AI analysis never writes to your inbox.'),
+        h('div', { class: 'muted small', style: 'margin-top:14px;line-height:1.6' }, 'Decorum reads your Gmail to build contacts from email signatures, and sends only the emails you approve. New mail is picked up automatically when you open the app and on a background schedule. AI analysis never writes to your inbox.'),
         h('div', { style: 'margin-top:16px;border-top:1px solid var(--line);padding-top:14px' }, [
           h('button', { class: 'btn btn-danger btn-small', onclick: async () => { await api('/api/auth/logout', { method: 'POST' }); location.reload(); } }, 'Sign out'),
         ]),
@@ -593,16 +578,8 @@ function peopleRowFull(c) {
   ]);
 }
 
-function loopRow(l, kind) {
-  const icon = kind === 'owe' ? '↩' : kind === 'promise' ? '✋' : '⏳';
-  const open = () => { location.hash = 'thread/' + encodeURIComponent(l.thread_id); };
-  return h('div', { class: 'loop-row', tabindex: '0', role: 'button', onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } } }, [
-    h('span', { class: 'loop-ic' }, icon),
-    h('div', { class: 'loop-main' }, [
-      h('div', { class: 'loop-subj' }, esc(l.subject || '(no subject)')),
-      h('div', { class: 'loop-date' }, relTime(l.last_date)),
-    ]),
-  ]);
+function headChips(c) {
+  return h('div', { class: 'chips' }, [['Category', c.category], ['Importance', c.importance], ['Status', c.status]].map(([k, v]) => h('span', { class: 'chip' }, [h('b', {}, k + ': '), esc(v || '—')])));
 }
 function sentenceLimit(text, max) {
   const t = String(text || '').trim();
