@@ -62,8 +62,8 @@ function render() {
   const app = $('#app');
   ROUTE = parseRoute();
   if (!STATE.user) { app.innerHTML = ''; app.append(hero()); prepareGoogleLink(); return; }
-  const nav = ['home', 'contacts', 'suggestions', 'settings'];
-  const labels = { home: ['Dashboard', '🏠'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
+  const nav = ['home', 'conversations', 'contacts', 'suggestions', 'settings'];
+  const labels = { home: ['Dashboard', '🏠'], conversations: ['Conversations', '💬'], contacts: ['Contacts', '👥'], suggestions: ['Stay connected', '✨'], settings: ['Settings', '⚙️'] };
   const active = ROUTE.name === 'contact' ? 'contacts' : nav.includes(ROUTE.name) ? ROUTE.name : 'home';
   const shell = h('div', { class: 'shell' }, [
     h('aside', { class: 'sidebar' }, [
@@ -174,44 +174,129 @@ function briefPasses(briefText, list, contacts, ownName) {
 const views = {
   home() {
     const c = h('div', {});
-    c.append(h('h2', { style: 'margin:0 0 4px' }, `Hi ${(STATE.user.name || '').split(' ')[0] || 'there'}`),
-      h('div', { class: 'muted small', style: 'margin-bottom:18px' }, 'Here is what is happening in your network.'));
+    c.append(h('h2', { style: 'margin:0 0 4px' }, `Hi ${(STATE.user.name || '').split(' ')[0] || 'there'}`));
+    const live = h('div', { class: 'live-line' }, 'Loading…');
+    c.append(live);
     const brief = h('div', { class: 'ai-brief' }, [h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…')]);
     c.append(brief);
     const stats = h('div', { class: 'stat-grid' });
     c.append(stats);
-    const twoCol = h('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:18px' });
-    c.append(twoCol);
-    twoCol.append(h('div', { class: 'card', id: 'staleCard' }, [h('h2', {}, 'Needs attention'), h('div', { class: 'empty' }, 'Loading…')]));
-    twoCol.append(h('div', { class: 'card', id: 'recentCard' }, [h('h2', {}, 'Recent conversations'), h('div', { class: 'empty' }, 'Loading…')]));
+    const cols = h('div', { class: 'home-cols' });
+    c.append(cols);
+    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, 'What to do next <span class="count-pill"></span>'), h('div', { class: 'empty' }, 'Loading…')]);
+    const keyCard = h('div', { class: 'card' }, [h('h2', {}, 'Key relationships'), h('div', { class: 'empty' }, 'Loading…')]);
+    cols.append(nextCard, keyCard);
+    const recCard = h('div', { class: 'card' }, [h('h2', {}, 'Recent conversations'), h('div', { class: 'empty' }, 'Loading…')]);
+    c.append(recCard);
+    const reload = () => Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
+      .then(([d, contacts]) => apply(d, contacts))
+      .catch(e => { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); });
+    const draftForAnswer = (draft, ans) => {
+      const body = (draft || '').replace(/^Let's talk this through before we decide\.\s*/i, '');
+      if (ans === 'Yes') return "Yes \u2014 I'd like to go ahead.\n\n" + body;
+      if (ans === 'No') return "No \u2014 I'd rather not for now.\n\n" + body;
+      return "Let's talk this through before we decide.\n\n" + body;
+    };
+    const stepRow = s => {
+      const row = h('div', { class: 'step' + (s.key ? ' key' : '') });
+      const head = h('div', { class: 'step-head', onclick: () => {
+        const wasOpen = row.classList.contains('open');
+        nextCard.querySelectorAll('.step.open').forEach(o => o.classList.remove('open'));
+        if (!wasOpen) { row.classList.add('open'); renderBody(); }
+      } }, [
+        h('div', { class: 'step-main' }, [
+          h('div', { class: 'step-title' }, [esc(s.title), s.key ? h('span', { class: 'star' }, ' ★') : null]),
+          h('div', { class: 'step-sub' }, [esc(s.name), s.company ? ' · ' + esc(s.company) : '', s.category ? ' · ' + esc(s.category) : ''].join('')),
+        ]),
+        h('span', { class: 'chev' }, '▾'),
+      ]);
+      const body = h('div', { class: 'step-body' });
+      row.append(head, body);
+      function renderBody() {
+        body.innerHTML = '';
+        body.append(h('div', { class: 'step-why' }, [
+          esc(s.why + ' '),
+          h('a', { href: '#contacts/' + encodeURIComponent(s.email || ''), onclick: e => { e.stopPropagation(); } }, 'See full analysis →'),
+        ]));
+        let ans = 'Talk first';
+        let ta;
+        if (s.decision) {
+          const seg = h('div', { class: 'decision' }, [
+            h('div', { class: 'decision-lbl' }, 'Your answer'),
+            h('div', { class: 'decision-opts' }, ['Talk first', 'Yes', 'No'].map(o => h('button', { class: 'opt' + (o === 'Talk first' ? ' active' : ''), onclick: () => { ans = o; seg.querySelectorAll('.opt').forEach(b => b.classList.toggle('active', b.textContent === o)); ta.value = draftForAnswer(s.draft, ans); } }, o))),
+            h('div', { class: 'decision-note' }, 'This is only a draft — you choose what to send.'),
+          ]);
+          body.append(seg);
+        }
+        ta = h('textarea', { class: 'draft', rows: 5 });
+        ta.value = draftForAnswer(s.draft, ans);
+        body.append(ta);
+        const note = h('div', { class: 'draft-note' });
+        body.append(h('div', { class: 'step-actions' }, [
+          h('button', { class: 'btn btn-primary btn-small', onclick: () => {
+            const subj = String(s.title || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
+            const mailto = 'mailto:' + encodeURIComponent(s.email || '') + '?subject=' + encodeURIComponent('Re: ' + subj) + '&body=' + encodeURIComponent(ta.value);
+            note.innerHTML = '';
+            note.append(h('div', { class: 'draft-kept' }, [
+              h('div', {}, 'Draft ready \u2014 nothing was sent yet. Open it in Gmail to send, or copy it:'),
+              h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [
+                h('a', { class: 'btn btn-ghost btn-small', href: mailto, target: '_blank' }, 'Open in Gmail ↗'),
+                h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
+              ]),
+            ]));
+          } }, 'Send'),
+          h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
+          h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
+        ]));
+        body.append(note);
+      }
+      return row;
+    };
     const apply = (d, contacts) => {
       const readable = parseBrief(d.brief);
       brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'));
       if (!d.aiReady) brief.append(h('div', {}, 'AI analysis is not configured yet.'));
       else if (readable && briefPasses(readable, d.stale, contacts, STATE.user && STATE.user.name)) brief.append(h('div', {}, readable));
-      else brief.append(h('div', { class: 'brief-fallback' }, [
-        h('span', {}, 'Your brief isn\'t ready yet'),
-        h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again'),
-      ]));
+      else brief.append(h('div', { class: 'brief-fallback' }, [h('span', {}, 'Your brief isn\'t ready yet'), h('button', { class: 'btn btn-ghost btn-small', onclick: refreshBrief }, 'Try again')]));
+      live.textContent = d.stats.stale > 0
+        ? `${d.stats.stale} key relationship${d.stats.stale === 1 ? ' needs' : 's need'} you`
+        : 'Your key relationships are in good shape';
       stats.innerHTML = '';
       const items = [
-        ['Contacts', d.stats.contacts], ['Conversations', d.stats.interactions], ['Needs attention', d.stats.stale], ['This week', d.stats.thisWeek],
+        ['Contacts', d.stats.contacts, () => { location.hash = 'contacts'; }],
+        ['Conversations', d.stats.interactions, () => { location.hash = 'conversations'; }],
+        ['What to do next', d.stats.stale, () => { const el = $('#whatsnext'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }],
+        ['This week', d.stats.thisWeek, () => { location.hash = 'conversations'; }],
       ];
-      for (const [l, n] of items) stats.append(h('div', { class: 'stat' }, [h('div', { class: 'num' }, n), h('div', { class: 'lbl' }, l)]));
-      const staleCard = $('#staleCard');
-      staleCard.innerHTML = '<h2>Needs attention <span class="count-pill"></span></h2>';
-      staleCard.querySelector('.count-pill').textContent = d.stats.stale;
-      if (!d.stale.length) staleCard.append(h('div', { class: 'empty' }, 'Nothing stale — your network is warm.'));
-      for (const ct of d.stale) staleCard.append(contactRow(ct, true));
-      const recCard = $('#recentCard');
+      for (const [l, n, go] of items) stats.append(h('div', { class: 'stat clickable', onclick: go }, [h('div', { class: 'num' }, n), h('div', { class: 'lbl' }, l)]));
+      nextCard.querySelector('.count-pill').textContent = d.stats.stale;
+      nextCard.querySelectorAll('.step').forEach(o => o.remove());
+      if (!d.steps.length) nextCard.append(h('div', { class: 'empty' }, 'Nothing needs you right now.'));
+      else for (const s of d.steps) nextCard.append(stepRow(s));
+      keyCard.innerHTML = '<h2>Key relationships</h2>';
+      if (!d.keyRelationships.length) keyCard.append(h('div', { class: 'empty' }, 'No key relationships yet \u2014 open a contact and mark \u2605 Key.'));
+      for (const g of d.keyRelationships) {
+        keyCard.append(h('div', { class: 'key-group' }, [
+          h('div', { class: 'key-cat' }, esc(g.category)),
+          ...g.people.map(p => h('div', { class: 'key-person', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(p.email); } }, [
+            avatar(p.name),
+            h('div', { class: 'key-main' }, [h('div', { class: 'key-name' }, esc(p.name)), h('div', { class: 'key-sub' }, esc([p.role, p.company].filter(Boolean).join(' · ')) || '\u2014')]),
+            h('span', { class: 'key-status ' + (p.status === 'Needs reply' || p.status === 'Promise open' || p.status === 'Overdue' ? 'need' : p.status === 'Active' ? 'warm' : 'cold') }, esc(p.status)),
+          ])),
+        ]));
+      }
       recCard.innerHTML = '<h2>Recent conversations</h2>';
-      if (!d.recent.length) recCard.append(h('div', { class: 'empty' }, 'No conversations yet — sync will bring them in.'));
-      for (const i of d.recent) recCard.append(h('div', { style: 'padding:10px 4px;border-bottom:1px solid var(--line)' }, [
-        h('div', { class: 'tl-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
-        h('div', { class: 'tl-subj' }, esc(i.subject)),
-        i.summary ? h('div', { class: 'tl-sum' }, esc(i.summary)) : null,
-        i.topics && i.topics.length ? h('div', { class: 'chips', style: 'margin-top:6px' }, i.topics.map(t => h('span', { class: 'chip' }, esc(t)))) : null,
-      ]));
+      if (!d.recent.length) recCard.append(h('div', { class: 'empty' }, 'No conversations yet \u2014 sync will bring them in.'));
+      for (const i of d.recent) {
+        const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
+        recCard.append(h('div', { class: 'conv-row', onclick: () => { if (other) location.hash = 'contacts/' + encodeURIComponent(other); } }, [
+          h('div', { class: 'conv-main' }, [
+            h('div', { class: 'conv-subj' }, esc(i.subject)),
+            i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
+          ]),
+          h('div', { class: 'conv-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
+        ]));
+      }
     };
     const refreshBrief = async () => {
       brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Analysing your network…'));
@@ -220,9 +305,29 @@ const views = {
         apply(d, contacts);
       } catch (e) { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); }
     };
-    Promise.all([api('/api/dashboard'), api('/api/contacts').catch(() => [])])
-      .then(([d, contacts]) => apply(d, contacts))
-      .catch(e => { brief.replaceChildren(h('span', { class: 'ai-tag' }, '✦ AI network brief'), h('div', {}, 'Could not load the dashboard: ' + esc(e.message))); });
+    reload();
+    return c;
+  },
+  conversations() {
+    const c = h('div', {});
+    c.append(h('h2', { style: 'margin:0 0 4px' }, 'Conversations'),
+      h('div', { class: 'muted small', style: 'margin-bottom:16px' }, 'Every thread with people you also wrote to — newsletters and no-reply senders are hidden.'));
+    const list = h('div', { class: 'card', style: 'padding:8px 14px' }, [h('div', { class: 'empty' }, [h('span', { class: 'spinner' }), 'Loading…'])]);
+    c.append(list);
+    api('/api/conversations').then(rows => {
+      list.innerHTML = '';
+      if (!rows.length) list.append(h('div', { class: 'empty' }, 'No conversations yet — sync will bring them in.'));
+      for (const i of rows) {
+        const other = (i.participants || []).find(e => e && e !== (STATE.user || {}).email) || '';
+        list.append(h('div', { class: 'conv-row', onclick: () => { if (other) location.hash = 'contacts/' + encodeURIComponent(other); } }, [
+          h('div', { class: 'conv-main' }, [
+            h('div', { class: 'conv-subj' }, esc(i.subject)),
+            i.summary ? h('div', { class: 'conv-sum' }, esc(i.summary)) : null,
+          ]),
+          h('div', { class: 'conv-date' }, relTime(i.last_date) + (i.direction === 'out' ? ' · you reached out' : '')),
+        ]));
+      }
+    }).catch(e => { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, 'Error: ' + esc(e.message))); });
     return c;
   },
   contacts() {
@@ -259,6 +364,7 @@ const views = {
           h('h1', {}, esc(ct.name || ct.email)),
           h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
           h('div', { class: 'chips' }, [
+            ct.is_key ? h('span', { class: 'chip key-chip' }, '★ Key') : null,
             ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
             ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
             h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}${ct.needs_attention ? ' · Needs attention' : ''}`),
@@ -267,6 +373,7 @@ const views = {
         h('div', { style: 'text-align:right' }, [
           h('div', { class: 'score-pill ' + scorePill(ct.score) }, `Relationship ${ct.score}`),
           h('a', { class: 'btn btn-ghost btn-small', style: 'margin-top:10px', href: 'https://mail.google.com/mail/u/0/#inbox?q=' + encodeURIComponent(ct.email), target: '_blank' }, 'Open in Gmail ↗'),
+          h('button', { class: 'btn btn-ghost btn-small key-btn' + (ct.is_key ? ' active' : ''), style: 'margin-top:8px;width:100%', onclick: async e => { e.target.disabled = true; try { const r = await api('/api/contacts/key', { method: 'POST', body: JSON.stringify({ email: ct.email }) }); e.target.textContent = r.is_key ? '★ Key ✓' : '☆ Mark as key'; e.target.classList.toggle('active', !!r.is_key); } catch (err) { alert(err.message); } e.target.disabled = false; } }, ct.is_key ? '★ Key ✓' : '☆ Mark as key'),
         ]),
       ]);
       body.append(head);
@@ -351,7 +458,7 @@ function contactRow(c, mini = false) {
   const row = h('div', { class: 'contact-row', onclick: () => { location.hash = 'contacts/' + encodeURIComponent(c.email); } }, [
     avatar(c.name),
     h('div', { class: 'contact-main' }, [
-      h('div', { class: 'contact-name' }, esc(c.name || c.email)),
+      h('div', { class: 'contact-name' }, [esc(c.name || c.email), c.is_key ? h('span', { class: 'star' }, ' ★') : null]),
       h('div', { class: 'contact-sub' }, esc(sub)),
     ]),
     !mini ? h('div', { class: 'score-pill ' + scorePill(c.score) }, c.score) : null,

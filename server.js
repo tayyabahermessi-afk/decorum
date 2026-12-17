@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS suggestions (id INTEGER PRIMARY KEY AUTOINCREMENT, us
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 `);
 try { db.exec('ALTER TABLE suggestions ADD COLUMN sig TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN is_key INTEGER DEFAULT 0'); } catch (e) {}
+try { db.exec('ALTER TABLE suggestions ADD COLUMN snoozed_until INTEGER DEFAULT 0'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sug_sig ON suggestions(user_sub, sig)'); } catch (e) {}
 for (const sql of [
   'CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_sub, internal_date)',
@@ -394,6 +396,91 @@ function needsAttentionMap(sub) {
   return map;
 }
 
+// ---------------- what to do next + key relationships ----------------
+function asksDecision(inter) {
+  if (!inter) return false;
+  const text = [inter.subject, inter.ai_summary, inter.ai_next, inter.snippet].filter(Boolean).join(' \n ');
+  if (/we need your decision|your decision (is|was) needed|please (confirm|decide)|awaiting your decision/i.test(text)) return true;
+  if (!text.includes('?')) return false;
+  return /(do|would|could|can|should|shall|will) (you|we|i)|your decision|let me know|what do you think|is that (ok|okay|fine)|confirm|approve|sign ?off|green light|go ahead|are you (ok|okay|fine|happy|sure)/i.test(text);
+}
+function draftFor(c, reason, inter, user) {
+  const first = (c && c.name ? String(c.name).trim().split(/\s+/)[0] : 'there');
+  const next = (inter && inter.ai_next) ? String(inter.ai_next).trim() : '';
+  const subj = (inter && inter.subject) ? String(inter.subject).trim() : '';
+  const topic = next || subj;
+  const sign = (user && user.name) ? '\n\nBest,\n' + user.name : '\n\nBest,';
+  let body;
+  if (reason === 'reply') body = 'Thanks for your message \u2014 sorry for the slow reply.' + (topic ? '\n\n' + topic + '.' : '');
+  else if (reason === 'promise') body = 'Just following up on what we discussed \u2014 I haven\'t forgotten my end.' + (topic ? '\n\n' + topic + '.' : '');
+  else if (reason === 'overdue') body = 'It\'s been a while \u2014 how are things' + (c && c.company ? ' at ' + c.company : '') + '?' + (topic ? '\n\n' + topic + '.' : '\n\nWould love to catch up.');
+  else if (reason === 'reconnect') body = 'It\'s been a while \u2014 how have you been' + (c && c.company ? ' at ' + c.company : '') + '?' + (topic ? '\n\n' + topic + '.' : '\n\nWould love to catch up.');
+  else if (reason === 'followup') body = topic ? topic + '.' : 'Just checking in on our last conversation.';
+  else body = topic ? topic + '.' : 'Quick hello \u2014 hope all is well.';
+  return 'Hi ' + first + ',' + '\n\n' + body + sign;
+}
+function buildSteps(sub, user) {
+  const now = Date.now();
+  const wrote = userWroteSet(sub);
+  const attn = needsAttentionMap(sub);
+  const contacts = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(sub).filter(c => realContact(c, wrote));
+  const cByEmail = new Map(contacts.map(c => [c.email, c]));
+  for (const c of contacts) {
+    if (!attn.has(c.email)) continue;
+    const sig = crypto.createHash('sha1').update(sub + '|attention|' + c.email).digest('hex');
+    db.prepare('INSERT OR IGNORE INTO suggestions(user_sub,contact_email,kind,text,created,sig) VALUES(?,?,?,?,?,?)')
+      .run(sub, c.email, 'attention', 'Attention needed: ' + (c.name || c.email), now, sig);
+  }
+  const rows = db.prepare("SELECT * FROM suggestions WHERE user_sub=? AND done=0 AND kind IN ('attention','reconnect','followup','ai') AND (snoozed_until IS NULL OR snoozed_until=0 OR snoozed_until<?)").all(sub, now);
+  const steps = [];
+  for (const s of rows) {
+    const c = s.contact_email ? cByEmail.get(s.contact_email) : null;
+    const attnReason = c ? attn.get(c.email) : null;
+    if (s.kind === 'attention' && !attnReason) continue;
+    let title, reason, why;
+    if (s.kind === 'attention' && c) {
+      reason = attnReason || 'overdue';
+      const nm = c.name || c.email;
+      if (reason === 'reply') { title = 'Reply to ' + nm; why = 'You owe ' + nm + ' a reply from your recent exchange.'; }
+      else if (reason === 'promise') { title = 'Follow up on your promise to ' + nm; why = 'Your last exchange mentioned a promise that is still open.'; }
+      else { title = 'Reconnect with ' + nm; why = 'Last contact was ' + relDays(c.last_contact_at) + ' days ago.'; }
+    } else {
+      reason = s.kind || 'idea';
+      title = s.text;
+      why = reason === 'reconnect' ? 'Suggested because it has been a while since you last connected.' : reason === 'followup' ? 'Flagged by the AI summary of your conversations.' : 'A fresh idea generated from your network.';
+    }
+    let inter = null;
+    if (c) inter = db.prepare('SELECT subject, ai_summary, ai_next, snippet FROM interactions WHERE user_sub=? AND participants LIKE ? ORDER BY last_date DESC LIMIT 1').get(sub, '%' + c.email + '%');
+    const decision = c ? asksDecision(inter) : false;
+    const tags = c ? (Array.isArray(c.tags) ? c.tags : JSON.parse(c.tags || '[]')) : [];
+    let draft = draftFor(c, reason, inter, user);
+    if (decision) draft = "Let's talk this through before we decide.\n\n" + draft;
+    steps.push({
+      id: s.id, key: Boolean(c && c.is_key), title, name: c ? (c.name || c.email) : (s.contact_email || ''), email: c ? c.email : s.contact_email,
+      company: c ? (c.company || '') : '', category: c ? (c.rel_type || tags[0] || 'Network') : 'Network',
+      why, decision, draft, reason, last_contact: c ? (c.last_contact_at || 0) : 0,
+    });
+  }
+  const pri = { reply: 0, promise: 1, overdue: 2, reconnect: 3, followup: 4, idea: 5 };
+  steps.sort((a, b) => (b.key ? 1 : 0) - (a.key ? 1 : 0) || ((pri[a.reason] ?? 9) - (pri[b.reason] ?? 9)) || (b.last_contact - a.last_contact));
+  return steps.slice(0, 5);
+}
+function keyRelationshipsFor(sub) {
+  const wrote = userWroteSet(sub);
+  const attn = needsAttentionMap(sub);
+  const rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND is_key=1').all(sub).filter(c => realContact(c, wrote));
+  const groups = new Map();
+  for (const c of rows) {
+    const tags = JSON.parse(c.tags || '[]');
+    const cat = c.rel_type || tags[0] || 'Key';
+    const reason = attn.get(c.email);
+    const status = reason ? (reason === 'reply' ? 'Needs reply' : reason === 'promise' ? 'Promise open' : 'Overdue') : (c.last_contact_at && c.last_contact_at > Date.now() - 30 * 86400e3 ? 'Active' : 'Quiet');
+    if (!groups.has(cat)) groups.set(cat, []);
+    groups.get(cat).push({ name: c.name || c.email, email: c.email, company: c.company || '', role: c.role || '', status, last_contact_at: c.last_contact_at, score: c.score || 50 });
+  }
+  return [...groups.entries()].map(([category, people]) => ({ category, people }));
+}
+
 // ---------------- sync ----------------
 const syncing = new Set();
 function countStats(user) {
@@ -650,7 +737,9 @@ const server = http.createServer(async (req, res) => {
       const real = realInteractions(user.google_sub, wrote);
       const now = Date.now();
       const realContacts = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(user.google_sub).filter(c => realContact(c, wrote));
-      const st = { contacts: realContacts.length, interactions: real.length, stale: attn.size, thisWeek: real.filter(i => i.last_date > now - 7 * 86400e3).length };
+      const steps = buildSteps(user.google_sub, user);
+      const keyRelationships = keyRelationshipsFor(user.google_sub);
+      const st = { contacts: realContacts.length, interactions: real.length, stale: steps.length, thisWeek: real.filter(i => i.last_date > now - 7 * 86400e3).length };
       const staleRows = db.prepare('SELECT * FROM contacts WHERE user_sub=?').all(user.google_sub)
         .filter(c => attn.has(c.email))
         .sort((a, b) => (a.last_contact_at || 0) - (b.last_contact_at || 0))
@@ -666,7 +755,15 @@ const server = http.createServer(async (req, res) => {
         try { brief = await dashboardBrief(user); db.prepare('INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run('brief_' + user.google_sub, Date.now() + '|' + brief); }
         catch (e) { console.warn('brief failed', e.message); }
       }
-      return send(res, 200, JSON.stringify({ stats: st, brief, stale: staleRows, recent, aiReady: aiReady() }));
+      return send(res, 200, JSON.stringify({ stats: st, brief, stale: staleRows, steps, keyRelationships, recent, aiReady: aiReady() }));
+    }
+    if (u.pathname === '/api/conversations' && req.method === 'GET') {
+      const wroteV = userWroteSet(user.google_sub);
+      const realV = realInteractions(user.google_sub, wroteV);
+      const q = (u.searchParams.get('q') || '').trim().toLowerCase();
+      const list = realV.slice().sort((a, b) => b.last_date - a.last_date).slice(0, 40)
+        .filter(i => !q || String(i.subject + ' ' + (i.ai_summary || '')).toLowerCase().includes(q));
+      return send(res, 200, JSON.stringify(list.map(i => ({ thread_id: i.thread_id, subject: i.subject, summary: i.ai_summary, topics: JSON.parse(i.ai_topics || '[]'), last_date: i.last_date, direction: i.direction, participants: JSON.parse(i.participants || '[]'), msg_count: i.msg_count }))));
     }
     if (u.pathname === '/api/contacts' && req.method === 'GET') {
       computeScores(user.google_sub);
@@ -677,6 +774,15 @@ const server = http.createServer(async (req, res) => {
       else rows = db.prepare('SELECT * FROM contacts WHERE user_sub=? ORDER BY last_contact_at DESC').all(user.google_sub);
       const attnC = needsAttentionMap(user.google_sub);
       return send(res, 200, JSON.stringify(rows.filter(c => realContact(c, wroteC)).map(c => ({ ...decorate(c), needs_attention: Boolean(attnC.get(c.email)) }))));
+    }
+    if (u.pathname === '/api/contacts/key' && req.method === 'POST') {
+      const b = JSON.parse(await readBody(req));
+      const email = (b.email || '').toLowerCase();
+      const kc = db.prepare('SELECT * FROM contacts WHERE user_sub=? AND email=?').get(user.google_sub, email);
+      if (!kc) return send(res, 404, JSON.stringify({ error: 'Contact not found.' }));
+      const nv = kc.is_key ? 0 : 1;
+      db.prepare('UPDATE contacts SET is_key=? WHERE user_sub=? AND email=?').run(nv, user.google_sub, email);
+      return send(res, 200, JSON.stringify({ ok: true, is_key: nv }));
     }
     if (u.pathname === '/api/contacts/by-email' && req.method === 'GET') {
       const email = (u.searchParams.get('email') || '').toLowerCase();
@@ -737,8 +843,9 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(await readBody(req));
       const owned = db.prepare('SELECT id FROM suggestions WHERE id=? AND user_sub=?').get(id, user.google_sub);
       if (!owned) return send(res, 404, JSON.stringify({ error: 'Not found.' }));
-      if (b.action === 'done') db.prepare('UPDATE suggestions SET done=1 WHERE id=?').run(id);
-      if (b.action === 'undone') db.prepare('UPDATE suggestions SET done=0 WHERE id=?').run(id);
+      if (b.action === 'done' || b.action === 'not-needed') db.prepare('UPDATE suggestions SET done=1, snoozed_until=0 WHERE id=?').run(id);
+      if (b.action === 'undone') db.prepare('UPDATE suggestions SET done=0, snoozed_until=0 WHERE id=?').run(id);
+      if (b.action === 'snooze') db.prepare('UPDATE suggestions SET snoozed_until=? WHERE id=?').run(Date.now() + 7 * 86400e3, id);
       return send(res, 200, JSON.stringify({ ok: true }));
     }
     return send(res, 404, 'not found');
