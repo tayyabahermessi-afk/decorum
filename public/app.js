@@ -242,18 +242,24 @@ const views = {
         body.append(ta);
         const note = h('div', { class: 'draft-note' });
         body.append(h('div', { class: 'step-actions' }, [
-          h('button', { class: 'btn btn-primary btn-small', onclick: () => {
+          h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
+            const btn = e.target;
+            btn.disabled = true; btn.textContent = 'Sending…';
             const subj = String(s.title || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
-            const mailto = 'mailto:' + encodeURIComponent(s.email || '') + '?subject=' + encodeURIComponent('Re: ' + subj) + '&body=' + encodeURIComponent(ta.value);
-            note.innerHTML = '';
-            note.append(h('div', { class: 'draft-kept' }, [
-              h('div', {}, 'Draft ready \u2014 nothing was sent yet. Open it in Gmail to send, or copy it:'),
-              h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [
-                h('a', { class: 'btn btn-ghost btn-small', href: mailto, target: '_blank' }, 'Open in Gmail ↗'),
-                h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
-              ]),
-            ]));
+            try {
+              await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: s.email || '', subject: 'Re: ' + subj, body: ta.value, threadId: s.thread_id || null }) });
+              note.innerHTML = '';
+              note.append(h('div', { class: 'draft-kept sent' }, '✓ Sent \u2014 it is now in your Gmail Sent folder.'));
+              if (s.id) { try { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'done' }) }); } catch (e2) {} }
+              setTimeout(reload, 900);
+            } catch (err) {
+              btn.disabled = false; btn.textContent = 'Send';
+              note.innerHTML = '';
+              if (err.message === 'need_scope') note.append(h('div', { class: 'draft-kept warn' }, [h('div', {}, 'Decorum needs permission to send email. Grant it once with Google — it adds only send access.'), h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [h('a', { class: 'btn btn-ghost btn-small', href: '/api/auth/google' }, 'Allow send access')])]));
+              else note.append(h('div', { class: 'draft-kept warn' }, 'Could not send: ' + esc(err.message)));
+            }
           } }, 'Send'),
+          h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
           h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
           h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + s.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
         ]));
@@ -397,14 +403,22 @@ const views = {
               ]) : null,
               ta = h('textarea', { class: 'draft', rows: 5 }),
               h('div', { class: 'step-actions', style: 'margin-top:10px' }, [
-                h('button', { class: 'btn btn-primary btn-small', onclick: () => {
-                  note.innerHTML = '';
-                  note.append(h('div', { class: 'draft-kept' }, [
-                    h('div', {}, 'Draft ready — nothing was sent yet. Copy it, or refine it here:'),
-                    h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [
-                      h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
-                    ]),
-                  ]));
+                h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
+                  const btn = e.target;
+                  btn.disabled = true; btn.textContent = 'Sending…';
+                  const subj = String(step.title || ct.name || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
+                  try {
+                    await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: ct.email || '', subject: 'Re: ' + subj, body: ta.value, threadId: null }) });
+                    note.innerHTML = '';
+                    note.append(h('div', { class: 'draft-kept sent' }, '✓ Sent \u2014 it is now in your Gmail Sent folder.'));
+                    if (step.id) { try { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'done' }) }); } catch (e2) {} }
+                    setTimeout(reload, 900);
+                  } catch (err) {
+                    btn.disabled = false; btn.textContent = 'Send';
+                    note.innerHTML = '';
+                    if (err.message === 'need_scope') note.append(h('div', { class: 'draft-kept warn' }, [h('div', {}, 'Decorum needs permission to send email. Grant it once with Google — it adds only send access.'), h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [h('a', { class: 'btn btn-ghost btn-small', href: '/api/auth/google' }, 'Allow send access')])]));
+                    else note.append(h('div', { class: 'draft-kept warn' }, 'Could not send: ' + esc(err.message)));
+                  }
                 } }, 'Send'),
                 h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'snooze' }) }); reload(); } }, 'Snooze a week'),
                 h('button', { class: 'btn btn-ghost btn-small', onclick: async () => { await api('/api/suggestions/' + step.id, { method: 'POST', body: JSON.stringify({ action: 'not-needed' }) }); reload(); } }, 'Not needed'),
@@ -608,18 +622,22 @@ const views = {
             h('div', { class: 'ec-lbl' }, 'Suggested reply'),
             ta,
             h('div', { class: 'step-actions' }, [
-              h('button', { class: 'btn btn-primary btn-small', onclick: () => {
+              h('button', { class: 'btn btn-primary btn-small', onclick: async e => {
+                const btn = e.target;
+                btn.disabled = true; btn.textContent = 'Sending…';
                 const subj = String(step.title || ct.name || '').replace(/^(Reply to|Follow up on your promise to|Reconnect with)\s+/i, '');
-                const mailto = 'mailto:' + encodeURIComponent(ct.email || email) + '?subject=' + encodeURIComponent('Re: ' + subj) + '&body=' + encodeURIComponent(ta.value);
-                note.innerHTML = '';
-                note.append(h('div', { class: 'draft-kept' }, [
-                  h('div', {}, 'Draft ready — nothing was sent yet. Open it in Gmail to send, or copy it:'),
-                  h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [
-                    h('a', { class: 'btn btn-ghost btn-small', href: mailto, target: '_blank' }, 'Open in Gmail ↗'),
-                    h('button', { class: 'btn btn-ghost btn-small', onclick: async e2 => { try { await navigator.clipboard.writeText(ta.value); e2.target.textContent = 'Copied ✓'; } catch (err) { e2.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
-                  ]),
-                ]));
+                try {
+                  await api('/api/email/send', { method: 'POST', body: JSON.stringify({ to: ct.email || email, subject: 'Re: ' + subj, body: ta.value, threadId: openTid }) });
+                  note.innerHTML = '';
+                  note.append(h('div', { class: 'draft-kept sent' }, '✓ Sent \u2014 it is now in your Gmail Sent folder.'));
+                } catch (err) {
+                  btn.disabled = false; btn.textContent = 'Send';
+                  note.innerHTML = '';
+                  if (err.message === 'need_scope') note.append(h('div', { class: 'draft-kept warn' }, [h('div', {}, 'Decorum needs permission to send email. Grant it once with Google — it adds only send access.'), h('div', { class: 'row', style: 'gap:8px;margin-top:8px;justify-content:flex-start' }, [h('a', { class: 'btn btn-ghost btn-small', href: '/api/auth/google' }, 'Allow send access')])]));
+                  else note.append(h('div', { class: 'draft-kept warn' }, 'Could not send: ' + esc(err.message)));
+                }
               } }, 'Send'),
+              h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Copied ✓'; } catch (err) { e.target.textContent = 'Copy failed'; } } }, 'Copy draft'),
               h('button', { class: 'btn btn-ghost btn-small', onclick: async e => { try { await navigator.clipboard.writeText(ta.value); e.target.textContent = 'Saved ✓'; } catch (err) { e.target.textContent = 'Save failed'; } } }, 'Save draft'),
             ]),
             note,

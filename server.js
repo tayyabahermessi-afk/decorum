@@ -80,7 +80,7 @@ const sessionCookie = token => `${SESSION_COOKIE}=${encodeURIComponent(token)}; 
 function authUrl(state) {
   const p = new URLSearchParams({
     client_id: CLIENT_ID, redirect_uri: OAUTH_REDIRECT, response_type: 'code',
-    scope: 'openid email profile https://www.googleapis.com/auth/gmail.readonly',
+    scope: 'openid email profile https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send',
     access_type: 'offline', prompt: 'select_account consent', include_granted_scopes: 'true', state
   });
   return 'https://accounts.google.com/o/oauth2/v2/auth?' + p.toString();
@@ -118,6 +118,37 @@ async function gmailFetch(sub, url) {
   const r = await fetch('https://gmail.googleapis.com' + url, { headers: { authorization: 'Bearer ' + token } });
   if (!r.ok) throw new Error('Gmail ' + r.status + ': ' + (await r.text()).slice(0, 200));
   return r.json();
+}
+async function gmailSend(sub, { to, subject, body, threadId }) {
+  const token = await gmailAccessToken(sub);
+  const subjectClean = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
+  const bodyB64 = Buffer.from(String(body || ''), 'utf8').toString('base64');
+  const raw = [
+    'To: ' + String(to).trim(),
+    'Subject: ' + subjectClean,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    bodyB64
+  ].join('\r\n');
+  const payload = { raw: b64url(Buffer.from(raw, 'utf8')) };
+  if (threadId) payload.threadId = String(threadId);
+  const r = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const txt = await r.text();
+  if (!r.ok) {
+    if (r.status === 403 && /insufficient|permission|scope/i.test(txt)) {
+      const err = new Error('need_scope');
+      err.needScope = true;
+      throw err;
+    }
+    throw new Error('Gmail send ' + r.status + ': ' + txt.slice(0, 200));
+  }
+  return JSON.parse(txt);
 }
 
 // ---------------- AI ----------------
@@ -1043,6 +1074,27 @@ const server = http.createServer(async (req, res) => {
       if (b.action === 'undone') db.prepare('UPDATE suggestions SET done=0, snoozed_until=0 WHERE id=?').run(id);
       if (b.action === 'snooze') db.prepare('UPDATE suggestions SET snoozed_until=? WHERE id=?').run(Date.now() + 7 * 86400e3, id);
       return send(res, 200, JSON.stringify({ ok: true }));
+    }
+    if (u.pathname === '/api/email/send' && req.method === 'POST') {
+      const b = JSON.parse((await readBody(req)) || '{}');
+      const to = String(b.to || '').trim();
+      const subject = String(b.subject || '').trim();
+      const body = String(b.body || '');
+      if (!EMAIL_RE.test(to)) return send(res, 400, JSON.stringify({ error: 'A valid recipient email is required.' }));
+      if (!subject) return send(res, 400, JSON.stringify({ error: 'A subject is required.' }));
+      if (!body.trim()) return send(res, 400, JSON.stringify({ error: 'The message body is empty.' }));
+      try {
+        const sent = await gmailSend(user.google_sub, { to, subject, body, threadId: b.threadId ? String(b.threadId) : null });
+        try {
+          const full = await gmailFetch(user.google_sub, `/gmail/v1/users/me/messages/${sent.id}?format=full`);
+          processMessage(user.google_sub, user, full);
+          console.log('sent', sent.id, '->', to, 'mirrored locally');
+        } catch (e) { console.warn('send: local mirror skipped', e.message); }
+        return send(res, 200, JSON.stringify({ ok: true, messageId: sent.id, threadId: sent.threadId || b.threadId || null }));
+      } catch (e) {
+        if (e.needScope) return send(res, 403, JSON.stringify({ error: 'need_scope', message: 'Decorum needs your permission to send email. Re-authorize with Google to grant it.' }));
+        throw e;
+      }
     }
     return send(res, 404, 'not found');
   } catch (e) {
