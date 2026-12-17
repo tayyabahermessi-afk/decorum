@@ -44,6 +44,10 @@ try { db.exec('ALTER TABLE contacts ADD COLUMN user_importance TEXT'); } catch (
 try { db.exec('ALTER TABLE contacts ADD COLUMN user_frequency TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE contacts ADD COLUMN notes TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE users ADD COLUMN history_id TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN sig_name TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN sig_role TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN sig_company TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE contacts ADD COLUMN sig_at INTEGER DEFAULT 0'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sug_sig ON suggestions(user_sub, sig)'); } catch (e) {}
 for (const sql of [
   'CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_sub, internal_date)',
@@ -304,11 +308,16 @@ function extractSignatureContact(body, fallbackName) {
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
     if (/^[-\u2014\u2013]{2,}\s*$/.test(t)) { start = i + 1; break; }
-    if (/^(best|kind|warm|regards|best regards|kind regards|warm regards|thanks|thank you|cheers|sincerely|yours|yours truly|many thanks|with thanks|thanks and best|all the best|regards,|thanks,)[,.!\s]*$/i.test(t) && lines[i + 1] !== undefined && lines[i + 1].trim()) { start = i + 1; break; }
+    if (/^(best|kind|warm|regards|best regards|kind regards|warm regards|thanks|thank you|cheers|sincerely|yours|yours truly|many thanks|with thanks|thanks and best|all the best|regards,|thanks,)[,.!\s]*$/i.test(t)) { start = i + 1; break; }
     if (/^sent from (my |an? )?(iphone|ipad|android|mobile|galaxy|tablet|device)/i.test(t)) { start = i + 1; break; }
   }
   let region;
-  if (start >= 0) region = lines.slice(start);
+  if (start >= 0) {
+    region = lines.slice(start);
+    // drop the blank lines that usually separate the closing from the name,
+    // so the first real line is the person's name
+    while (region.length && !region[0].trim()) region.shift();
+  }
   else {
     // no signature marker: only trust a block that ends with real contact info
     const nonEmpty = [];
@@ -607,13 +616,32 @@ function keyRelationshipsFor(sub) {
 const CATEGORIES = ['Client', 'Investor', 'Partner', 'Advisor', 'Vendor', 'Peer'];
 const CAT_RE = {
   Client: /client|customer|account\b/i,
-  Investor: /investor|invest|venture|\bvc\b|fund|angel|portfolio/i,
-  Partner: /partner|partnership/i,
-  Advisor: /advisor|adviser|mentor|consult|coach|board/i,
-  Vendor: /vendor|supplier|provider|contractor/i,
+  Investor: /investor|invest|venture|ventures|\bvc\b|\bfund\b|capital|angel|portfolio|partners\b|principal|general partner|\bgp\b|\blp\b/i,
+  Partner: /partner|partnership|alliance|reseller|channel/i,
+  Advisor: /advisor|adviser|mentor|consult|coach|board member|board of|non-?exec/i,
+  Vendor: /vendor|supplier|provider|contractor|agency|freelance/i,
 };
+// A category read straight from the sign-off block: the title and company a
+// person writes under their own name is better evidence than anything inferred.
+function categoryFromSignoff(c) {
+  const role = String(c.sig_role || '');
+  const company = String(c.sig_company || '');
+  if (!role && !company) return null;
+  // Title first: it states the relationship most directly.
+  const roleHits = [];
+  for (const [cat, re] of Object.entries(CAT_RE)) if (re.test(role)) roleHits.push(cat);
+  if (roleHits.length === 1) return roleHits[0];
+  if (roleHits.length > 1) return roleHits[0];
+  for (const [cat, re] of Object.entries(CAT_RE)) if (re.test(company)) return cat;
+  return null;
+}
 function contactCategory(c) {
+  // 1. the user's own choice always wins
   if (c.user_category && CATEGORIES.includes(c.user_category)) return c.user_category;
+  // 2. the email sign-off block (role + company they signed with)
+  const fromSig = categoryFromSignoff(c);
+  if (fromSig) return fromSig;
+  // 3. AI relationship type, then any other text we hold
   const rel = String(c.rel_type || '');
   if (CATEGORIES.includes(rel)) return rel;
   const hay = [rel, String(c.role || ''), String(c.company || ''), String(c.ai_summary || ''), ...(JSON.parse(c.tags || '[]'))].filter(Boolean).join(' ');
@@ -784,6 +812,22 @@ function processMessage(sub, user, full) {
       msgs_in=contacts.msgs_in+excluded.msgs_in, msgs_out=contacts.msgs_out+excluded.msgs_out, updated=excluded.updated`);
     upd.run(sub, o.email, nm || o.email, dateMs, dateMs, dirIn ? 1 : 0, dirIn ? 0 : 1, Date.now());
   }
+  // The sign-off block is the authority on who this person is. Read it from
+  // every inbound message from a real person and store it verbatim.
+  if (from.email && from.email !== user.email && !isNoReplyEmail(from.email, from.name)) {
+    try {
+      const sg = extractSignatureContact(body, from.name);
+      const nm = (sg.name && !isGreetingName(sg.name)) ? sg.name : '';
+      if (nm || sg.role || sg.company) {
+        db.prepare(`UPDATE contacts SET
+          sig_name=CASE WHEN length(?)>0 THEN ? ELSE sig_name END,
+          sig_role=CASE WHEN length(?)>0 THEN ? ELSE sig_role END,
+          sig_company=CASE WHEN length(?)>0 THEN ? ELSE sig_company END,
+          sig_at=? WHERE user_sub=? AND email=?`)
+          .run(nm, nm, sg.role || '', sg.role || '', sg.company || '', sg.company || '', dateMs, sub, from.email);
+      }
+    } catch (e) { console.warn('signoff read failed', full.id, e.message); }
+  }
   const int = db.prepare('SELECT * FROM interactions WHERE user_sub=? AND thread_id=?').get(sub, full.threadId);
   const parts = JSON.stringify([...new Set([from.email, ...tos.map(x => x.email), ...ccs.map(x => x.email)].filter(Boolean))]);
   if (int) {
@@ -854,6 +898,7 @@ async function syncUser(sub, trigger, opts = {}) {
     try { await applySignatureContacts(sub); } catch (e) { console.warn('signature contacts failed', sub, e.message); }
     db.prepare('UPDATE users SET last_sync=?, sync_error=NULL WHERE google_sub=?').run(Date.now(), sub);
     db.prepare("DELETE FROM kv WHERE k=?").run('brief_' + sub);
+    try { backfillSignoffs(sub); } catch (e) { console.warn('signoff backfill failed', sub, e.message); }
     await analyzeContacts(sub);
     const st = countStats(user);
     console.log('sync done', sub, JSON.stringify(st));
@@ -863,6 +908,31 @@ async function syncUser(sub, trigger, opts = {}) {
     db.prepare('UPDATE users SET sync_error=? WHERE google_sub=?').run(String(e.message || e).slice(0, 300), sub);
     return { started: true, error: String(e.message || e) };
   } finally { syncing.delete(sub); }
+}
+// Read the sign-off block of every stored inbound message and fill in
+// sig_name / sig_role / sig_company for contacts that have none yet.
+function backfillSignoffs(sub) {
+  const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
+  if (!user) return 0;
+  const rows = db.prepare('SELECT msg_id, from_addr, from_name, body, internal_date FROM messages WHERE user_sub=? AND from_addr!=? ORDER BY internal_date ASC').all(sub, user.email);
+  let n = 0;
+  for (const m of rows) {
+    if (!m.from_addr || isNoReplyEmail(m.from_addr, m.from_name)) continue;
+    let sg;
+    try { sg = extractSignatureContact(m.body, m.from_name); } catch (e) { continue; }
+    const nm = (sg.name && !isGreetingName(sg.name)) ? sg.name : '';
+    if (!nm && !sg.role && !sg.company) continue;
+    const res = db.prepare(`UPDATE contacts SET
+      sig_name=CASE WHEN length(?)>0 THEN ? ELSE sig_name END,
+      sig_role=CASE WHEN length(?)>0 THEN ? ELSE sig_role END,
+      sig_company=CASE WHEN length(?)>0 THEN ? ELSE sig_company END,
+      sig_at=? WHERE user_sub=? AND email=?`)
+      .run(nm, nm, sg.role || '', sg.role || '', sg.company || '', sg.company || '', m.internal_date, sub, m.from_addr);
+    if (res.changes) n++;
+  }
+  const filled = db.prepare('SELECT COUNT(*) n FROM contacts WHERE user_sub=? AND (sig_name IS NOT NULL OR sig_role IS NOT NULL OR sig_company IS NOT NULL)').get(sub);
+  console.log('signoff backfill', sub, 'messages read', rows.length, 'contacts with a sign-off', filled.n);
+  return n;
 }
 function startSync(sub, trigger) { _realPeopleCache.delete(sub); if (!syncing.has(sub)) syncUser(sub, trigger).catch(e => console.error('sync async', e.message)); }
 async function gmailProfile(sub) {
@@ -921,6 +991,7 @@ async function watchUser(sub, trigger) {
     if (newMsgs > 0) {
       db.prepare("DELETE FROM kv WHERE k=?").run('brief_' + sub);
       try { await summarizePending(sub); } catch (e) { console.warn('watch summarize failed', sub, e.message); }
+      try { backfillSignoffs(sub); } catch (e) { console.warn('watch signoff failed', sub, e.message); }
       try { await analyzeContacts(sub); } catch (e) { console.warn('watch analyze failed', sub, e.message); }
       console.log('watch', sub, 'new', newMsgs, 'history', prev, '->', histId);
     }
@@ -996,8 +1067,13 @@ async function summarizePending(sub) {
 }
 async function contactProfile(user, contact, interactions) {
   const sample = interactions.slice(0, 12).map(i => ({ date: new Date(i.last_date).toISOString().slice(0, 10), subject: i.subject, summary: i.ai_summary || i.snippet || '', topics: i.ai_topics ? JSON.parse(i.ai_topics) : [] }));
-  const sys = 'You build contact profiles for a personal CRM from email history. Return ONLY JSON: {"company":"company or organization, or null","role":"their likely role/title, or null","rel_type":"one of client | vendor | partner | colleague | mentor | investor | friend | recruiter | other","summary":"2-3 sentences: who they are and the nature of the relationship","tags":["<3-6 short tags>"]}. Be conservative; use null when unknown.';
-  const j = await aiJSON(sys, JSON.stringify({ name: contact.name, email: contact.email, interactions: sample }));
+  const sys = 'You build contact profiles for a personal CRM from email history. The signoff block (the title and company the person writes under their own name at the end of their emails) is the STRONGEST evidence of who they are and what the relationship is: when a signoff is given, take its role and company as fact and base rel_type on them. Return ONLY JSON: {"company":"company or organization, or null","role":"their role/title, or null","rel_type":"one of client | vendor | partner | colleague | mentor | investor | friend | recruiter | other","summary":"2-3 sentences: who they are and the nature of the relationship","tags":["<3-6 short tags>"]}. Be conservative; use null when unknown.';
+  const signoff = (contact.sig_name || contact.sig_role || contact.sig_company)
+    ? { name: contact.sig_name || '', role: contact.sig_role || '', company: contact.sig_company || '' } : null;
+  const j = await aiJSON(sys, JSON.stringify({ name: contact.sig_name || contact.name, email: contact.email, signoff, interactions: sample }));
+  // never let the model contradict what the person signed with
+  if (signoff && signoff.role) j.role = signoff.role;
+  if (signoff && signoff.company) j.company = signoff.company;
   return j;
 }
 async function relationshipInsight(user, contact) {
@@ -1324,7 +1400,12 @@ const server = http.createServer(async (req, res) => {
 });
 
 function decorate(c) {
-  return { ...c, tags: JSON.parse(c.tags || '[]'), last_contact_days: c.last_contact_at ? relDays(c.last_contact_at) : null, score: c.score || scoreContact(c) };
+  // The sign-off block outranks the From header and anything AI inferred.
+  const name = (c.sig_name && !isGreetingName(c.sig_name)) ? c.sig_name : (isGreetingName(c.name) ? (c.email || '') : c.name);
+  const role = c.sig_role || c.role || '';
+  const company = c.sig_company || c.company || '';
+  return { ...c, name, role, company, signoff: (c.sig_name || c.sig_role || c.sig_company) ? { name: c.sig_name || '', role: c.sig_role || '', company: c.sig_company || '' } : null,
+    tags: JSON.parse(c.tags || '[]'), last_contact_days: c.last_contact_at ? relDays(c.last_contact_at) : null, score: c.score || scoreContact(c) };
 }
 
 const PORT = process.env.PORT || 3001;
