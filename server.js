@@ -311,6 +311,20 @@ function extractSignatureContact(body, fallbackName) {
   }
   return { name: name || String(fallbackName || '').trim(), email, role, company, fromBody: Boolean(name) };
 }
+function threadCounterpart(sub, threadId, userEmail) {
+  // The real person behind a mailbox-sender message: the newest message in the
+  // thread from anyone who is not the user and not a shared mailbox sender.
+  const rows = db.prepare('SELECT from_addr, from_name, internal_date FROM messages WHERE user_sub=? AND thread_id=? ORDER BY internal_date DESC').all(sub, threadId);
+  for (const r of rows) {
+    const e = String(r.from_addr || '').toLowerCase();
+    if (!e) continue;
+    if (e === String(userEmail || '').toLowerCase()) continue;
+    if (SIGNATURE_CONTACT_FROM.includes(e)) continue;
+    if (isNoReplyEmail(e, r.from_name)) continue;
+    return { email: r.from_addr, name: r.from_name || '' };
+  }
+  return null;
+}
 async function applySignatureContacts(sub) {
   const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
   // canonical key for signers whose signature carries no distinct email
@@ -348,7 +362,18 @@ async function applySignatureContacts(sub) {
       } catch (e) { console.warn('signature refetch failed', m.msg_id, e.message); }
     }
     const goodEmail = sig.email && sig.email !== m.from_addr && sig.email !== (user && user.email) && !isNoReplyEmail(sig.email, '');
-    const target = goodEmail ? sig.email : RAW_CANON;
+    let target = goodEmail ? sig.email : null;
+    if (!target) {
+      // No distinct signature email: the contact is whoever else is in this thread.
+      const cp = threadCounterpart(sub, m.thread_id, user && user.email);
+      if (!cp || !cp.email) continue;
+      target = cp.email;
+      if (!sig.name && cp.name) sig.name = cp.name;
+    }
+    if (!sig.name) {
+      const own = db.prepare('SELECT from_name FROM messages WHERE user_sub=? AND from_addr=? AND from_name IS NOT NULL AND from_name!=\'\' ORDER BY internal_date DESC LIMIT 1').get(sub, target);
+      if (own && own.from_name) sig.name = own.from_name;
+    }
     const idn = { name: sig.name || m.from_name || target, role: sig.role || '', company: sig.company || '', fromBody: Boolean(sig.fromBody) };
     const existing = identities.get(target);
     // for a shared mailbox, real signature names win over From-header fallbacks
@@ -392,7 +417,7 @@ async function applySignatureContacts(sub) {
   // rebuild every signature identity fresh from the rewritten messages
   // (replace the row instead of adding to it, so counts stay exact)
   for (const target of identities.keys()) db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, target);
-  if (hasMoved) for (const raw of SIGNATURE_CONTACT_FROM) db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, raw);
+  for (const raw of new Set([...SIGNATURE_CONTACT_FROM, RAW_CANON])) db.prepare('DELETE FROM contacts WHERE user_sub=? AND email=?').run(sub, raw);
   for (const [target, idn] of identities) {
     const u = db.prepare('SELECT COUNT(*) n FROM messages WHERE user_sub=? AND from_addr=?').get(sub, target);
     const o = user ? db.prepare('SELECT COUNT(*) n FROM messages WHERE user_sub=? AND from_addr=? AND to_addrs LIKE ?').get(sub, user.email, '%' + target + '%') : { n: 0 };
@@ -828,8 +853,8 @@ async function dashboardBrief(user) {
   const recent = realInteractions(user.google_sub, wrote).sort((a, b) => b.last_date - a.last_date).slice(0, 5)
     .map(r => ({ subject: r.subject, summary: r.ai_summary || '' }));
   if (!aiReady()) return 'AI analysis is not configured.';
-  const sys = 'You are a network intelligence analyst. Write 3-4 concise, warm sentences (no headings, no bullets, no markdown) for a personal CRM dashboard: what is happening in the person\'s professional network right now, who needs attention (only ever people from the needs_attention list), and one gentle suggested priority. Never invent names; only use what is provided.';
-  const j = await callAI(sys, JSON.stringify({ needs_attention: attnRows.map(s => ({ name: s.name, company: s.company, rel_type: s.rel_type, last_contact_days: relDays(s.last_contact_at) })), recent }), 2);
+  const sys = 'You are a network intelligence analyst. Write 3-4 concise, warm sentences (no headings, no bullets, no markdown) for a personal CRM dashboard: what is happening in the person\'s professional network right now, who needs attention (only ever people from the needs_attention list, named by their real name), and one gentle suggested priority. Never invent names or people; only use what is provided.';
+  const j = await callAI(sys, JSON.stringify({ needs_attention: attnRows.map(s => ({ name: s.name || s.email, email: s.email, company: s.company, rel_type: s.rel_type, last_contact_days: relDays(s.last_contact_at) })), recent }), 2);
   return String(j).replace(/^```|```$/g, '').trim();
 }
 
@@ -919,7 +944,7 @@ const server = http.createServer(async (req, res) => {
       }));
       let brief = null;
       const cached = u.searchParams.get('brief') === 'refresh' ? null : db.prepare('SELECT v FROM kv WHERE k=?').get('brief_' + user.google_sub);
-      if (cached && Date.now() - Number(cached.v.split('|')[0]) < 6 * 3600e3) brief = cached.v.split('|')[1];
+      if (cached && Date.now() - Number(cached.v.split('|')[0]) < 10 * 60e3) brief = cached.v.split('|')[1];
       else if (aiReady()) {
         try { brief = await dashboardBrief(user); db.prepare('INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run('brief_' + user.google_sub, Date.now() + '|' + brief); }
         catch (e) { console.warn('brief failed', e.message); }
