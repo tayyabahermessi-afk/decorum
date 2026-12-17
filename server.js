@@ -32,6 +32,7 @@ try { db.exec('ALTER TABLE contacts ADD COLUMN user_category TEXT'); } catch (e)
 try { db.exec('ALTER TABLE contacts ADD COLUMN user_importance TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE contacts ADD COLUMN user_frequency TEXT'); } catch (e) {}
 try { db.exec('ALTER TABLE contacts ADD COLUMN notes TEXT'); } catch (e) {}
+try { db.exec('ALTER TABLE users ADD COLUMN history_id TEXT'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sug_sig ON suggestions(user_sub, sig)'); } catch (e) {}
 for (const sql of [
   'CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_sub, internal_date)',
@@ -833,14 +834,83 @@ async function syncUser(sub, trigger, opts = {}) {
   } finally { syncing.delete(sub); }
 }
 function startSync(sub, trigger) { if (!syncing.has(sub)) syncUser(sub, trigger).catch(e => console.error('sync async', e.message)); }
-// periodic refresh: every 20 min, sync users whose data is older than 6h (app must be alwaysOn)
+async function gmailProfile(sub) {
+  const r = await gmailFetch(sub, '/gmail/v1/users/me/profile');
+  return r;
+}
+async function gmailHistory(sub, startHistoryId, pageToken) {
+  const params = new URLSearchParams({ startHistoryId: String(startHistoryId), historyTypes: 'messageAdded,messageDeleted', maxResults: '500' });
+  if (pageToken) params.set('pageToken', pageToken);
+  return gmailFetch(sub, '/gmail/v1/users/me/history?' + params.toString());
+}
+async function watchUser(sub, trigger) {
+  if (syncing.has(sub)) return { started: false, trigger };
+  const user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(sub);
+  if (!user) return { started: false, error: 'user not found' };
+  syncing.add(sub);
+  const t0 = Date.now();
+  try {
+    const prof = await gmailProfile(sub);
+    const histId = String(prof.historyId || '');
+    const prev = String(user.history_id || '');
+    let newMsgs = 0;
+    if (prev && prev !== histId) {
+      let pt = '';
+      let pages = 0;
+      do {
+        const hist = await gmailHistory(sub, prev, pt);
+        for (const ev of (hist.history || [])) {
+          for (const m of (ev.messagesAdded || [])) {
+            const id = m.message && m.message.id;
+            if (!id) continue;
+            if (db.prepare('SELECT 1 FROM messages WHERE msg_id=?').get(id)) continue;
+            try {
+              const full = await gmailFetch(sub, '/gmail/v1/users/me/messages/' + id + '?format=full');
+              processMessage(sub, user, full);
+              newMsgs++;
+            } catch (e) { console.warn('watch skip', id, e.message); }
+          }
+          for (const m of (ev.messagesDeleted || [])) {
+            const id = m.message && m.message.id;
+            if (!id) continue;
+            const row = db.prepare('SELECT from_addr, thread_id FROM messages WHERE msg_id=?').get(id);
+            db.prepare('DELETE FROM messages WHERE msg_id=?').run(id);
+            if (row) {
+              const rem = db.prepare('SELECT COUNT(*) n FROM messages WHERE user_sub=? AND thread_id=?').get(sub, row.thread_id);
+              if (rem && rem.n === 0) db.prepare('DELETE FROM interactions WHERE user_sub=? AND thread_id=?').run(sub, row.thread_id);
+            }
+          }
+        }
+        pt = hist.nextPageToken || '';
+        pages++;
+        if (pages > 10) break;
+      } while (pt);
+    }
+    db.prepare('UPDATE users SET history_id=?, last_sync=? WHERE google_sub=?').run(histId, Date.now(), sub);
+    if (newMsgs > 0) {
+      db.prepare("DELETE FROM kv WHERE k=?").run('brief_' + sub);
+      try { await summarizePending(sub); } catch (e) { console.warn('watch summarize failed', sub, e.message); }
+      try { await analyzeContacts(sub); } catch (e) { console.warn('watch analyze failed', sub, e.message); }
+      console.log('watch', sub, 'new', newMsgs, 'history', prev, '->', histId);
+    }
+    return { started: true, newMsgs, trigger, elapsed: Date.now() - t0 };
+  } catch (e) {
+    console.error('watch failed', sub, e.message);
+    db.prepare('UPDATE users SET sync_error=? WHERE google_sub=?').run(String(e.message || e).slice(0, 300), sub);
+    return { started: true, error: String(e.message || e) };
+  } finally { syncing.delete(sub); }
+}
+function startWatch(sub, trigger) { if (!syncing.has(sub)) watchUser(sub, trigger).catch(e => console.error('watch async', e.message)); }
+// continuous watch: every 90s check Gmail history for changes and ingest them;
+// a full resync only runs if a user has been stale for 24h (rare safety net)
 setInterval(() => {
   const users = db.prepare('SELECT google_sub FROM users').all();
   for (const u of users) {
     const row = db.prepare('SELECT last_sync FROM users WHERE google_sub=?').get(u.google_sub);
-    if (!row || Date.now() - (row.last_sync || 0) > 60 * 60e3) startSync(u.google_sub, 'schedule');
+    if (!row || Date.now() - (row.last_sync || 0) > 24 * 3600e3) startSync(u.google_sub, 'schedule');
+    else startWatch(u.google_sub, 'watch');
   }
-}, 20 * 60e3);
+}, 90e3);
 
 async function analyzeContacts(sub) {
   if (!aiReady()) return;
@@ -951,7 +1021,7 @@ const server = http.createServer(async (req, res) => {
 
     if (u.pathname === '/api/state' && req.method === 'GET') {
       const user = sessionUser(req);
-      if (user && Date.now() - (user.last_sync || 0) > 60 * 60e3) startSync(user.google_sub, 'onopen');
+      if (user && Date.now() - (user.last_sync || 0) > 5 * 60e3) startWatch(user.google_sub, 'onopen');
       return send(res, 200, JSON.stringify({ oauthConfigured: oauthConfigured(), aiReady: aiReady(), user, syncing: user ? syncing.has(user.google_sub) : false, now: Date.now() }));
     }
     if (u.pathname === '/api/auth/url' && req.method === 'GET') {
