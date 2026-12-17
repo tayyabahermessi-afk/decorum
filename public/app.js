@@ -183,7 +183,7 @@ const views = {
     c.append(stats);
     const cols = h('div', { class: 'home-cols' });
     c.append(cols);
-    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, 'What to do next <span class="count-pill"></span>'), h('div', { class: 'empty' }, 'Loading…')]);
+    const nextCard = h('div', { class: 'card', id: 'whatsnext' }, [h('h2', {}, ['What to do next', h('span', { class: 'count-pill' }, '0')]), h('div', { class: 'empty' }, 'Loading…')]);
     const keyCard = h('div', { class: 'card' }, [h('h2', {}, 'Key relationships'), h('div', { class: 'empty' }, 'Loading…')]);
     cols.append(nextCard, keyCard);
     const recCard = h('div', { class: 'card' }, [h('h2', {}, 'Recent conversations'), h('div', { class: 'empty' }, 'Loading…')]);
@@ -506,7 +506,6 @@ function contactRowFull(c) {
         h('span', { class: 'chip cat-' + c.category.toLowerCase() }, esc(c.category)),
         h('span', { class: 'chip imp-' + c.importance.toLowerCase() }, esc(c.importance)),
         h('span', { class: 'chip st-' + c.status.toLowerCase().replace(/\s+/g, '-') }, esc(c.status)),
-        c.needs_attention ? h('span', { class: 'chip st-needs-you' }, 'Needs you') : null,
       ]),
       h('div', { class: 'contact-next' }, nextTxt),
     ]),
