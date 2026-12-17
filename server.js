@@ -16,7 +16,6 @@ function resolveDataDir() {
 const DATA = resolveDataDir();
 console.log('Decorum data dir:', DATA, process.env.DATA_DIR ? '(runtime persistent)' : '(temporary)');
 const db = new DatabaseSync(path.join(DATA, 'app.db'));
-console.log('boot db: users', db.prepare('SELECT COUNT(*) n FROM users').get().n, '| msgs', db.prepare('SELECT COUNT(*) n FROM messages').get().n, '| contacts', db.prepare('SELECT COUNT(*) n FROM contacts').get().n);
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (google_sub TEXT PRIMARY KEY, email TEXT, name TEXT, picture TEXT, refresh_enc TEXT, created INTEGER, last_sync INTEGER, sync_error TEXT);
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, google_sub TEXT, created INTEGER);
@@ -40,6 +39,7 @@ for (const sql of [
   'CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_sub, last_contact_at)',
   'CREATE INDEX IF NOT EXISTS idx_sug_user ON suggestions(user_sub, done)',
 ]) { try { db.exec(sql); } catch (e) {} }
+console.log('boot db: users', db.prepare('SELECT COUNT(*) n FROM users').get().n, '| msgs', db.prepare('SELECT COUNT(*) n FROM messages').get().n, '| contacts', db.prepare('SELECT COUNT(*) n FROM contacts').get().n);
 
 // ---------------- config ----------------
 const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://decorum.apps.argus.hermessi.com').replace(/\/$/, '');
@@ -60,7 +60,8 @@ const AI_MODEL = process.env.AI_MODEL || 'gemini-3.5-flash-lite';
 const COOKIE_SECURE = !APP_BASE_URL.includes('localhost');
 console.log('OAuth client:', CLIENT_ID ? CLIENT_ID.slice(0, 18) + '...' : 'MISSING', '| redirect:', OAUTH_REDIRECT);
 const encKeyBytes = () => crypto.createHash('sha256').update(TOKEN_ENCRYPTION_KEY).digest();
-function encrypt(plain) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', encKeyBytes(), iv); const e = Buffer.concat([c.update(plain, 'utf8'), c.final()]); return `${iv.toString('base64')}.${c.getAuthTag().toString('base64')}.${e.toString('base64')}`; }
+function encrypt(plain) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', encKeyBytes(), iv); const e = Buffer.concat([c.update(plain, 'utf8'), c.final()]); 
+return `${iv.toString('base64')}.${c.getAuthTag().toString('base64')}.${e.toString('base64')}`; }
 function decrypt(blob) { const [ivB, tagB, eB] = blob.split('.'); const d = crypto.createDecipheriv('aes-256-gcm', encKeyBytes(), Buffer.from(ivB, 'base64')); d.setAuthTag(Buffer.from(tagB, 'base64')); return Buffer.concat([d.update(Buffer.from(eB, 'base64')), d.final()]).toString('utf8'); }
 const oauthConfigured = () => Boolean(CLIENT_ID && CLIENT_SECRET && TOKEN_ENCRYPTION_KEY && OAUTH_REDIRECT);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
