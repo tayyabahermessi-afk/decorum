@@ -15,6 +15,7 @@ function resolveDataDir() {
 }
 const DATA = resolveDataDir();
 console.log('Decorum data dir:', DATA, process.env.DATA_DIR ? '(runtime persistent)' : '(temporary)');
+console.log('boot db: users', db.prepare('SELECT COUNT(*) n FROM users').get().n, '| msgs', db.prepare('SELECT COUNT(*) n FROM messages').get().n, '| contacts', db.prepare('SELECT COUNT(*) n FROM contacts').get().n);
 const db = new DatabaseSync(path.join(DATA, 'app.db'));
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (google_sub TEXT PRIMARY KEY, email TEXT, name TEXT, picture TEXT, refresh_enc TEXT, created INTEGER, last_sync INTEGER, sync_error TEXT);
