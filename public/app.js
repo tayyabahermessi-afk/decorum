@@ -356,15 +356,6 @@ const views = {
           h('div', { style: 'flex:1;min-width:0' }, [
             h('h1', {}, esc(ct.name || ct.email)),
             h('div', { class: 'sub' }, [esc(ct.email), (ct.company ? ' · ' + esc(ct.company) : '') + (ct.role ? ' · ' + esc(ct.role) : '')].join('')),
-            h('div', { class: 'chips' }, [
-              ct.is_key ? h('span', { class: 'chip key-chip' }, '★ Key') : null,
-              ct.category ? h('span', { class: 'chip cat-' + ct.category.toLowerCase() }, esc(ct.category)) : null,
-              ct.importance ? h('span', { class: 'chip imp-' + ct.importance.toLowerCase() }, esc(ct.importance)) : null,
-              ct.status ? h('span', { class: 'chip st-' + ct.status.toLowerCase().replace(/\s+/g, '-') }, esc(ct.status)) : null,
-              ct.rel_type ? h('span', { class: 'chip' }, esc(ct.rel_type)) : null,
-              ct.tags.map(t => h('span', { class: 'chip' }, esc(t))),
-              h('span', { class: 'chip', style: 'background:#eef0fb' }, `Last contact ${relTime(ct.last_contact_at)}`),
-            ]),
           ]),
         ]);
         body.append(head);
